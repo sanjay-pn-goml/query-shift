@@ -2,95 +2,95 @@
 
 ## Team
 
-- Team name: Team 2 
-- Members and roles (for this project scope) : Tanu Kumari - Backend & AI Engineer, Sanjay P N - Backend & Data Engineer, Diwakar R M - AI engineer, Sivakarthick B - AI engineer
+- Team name: Team 2
+- Members and roles (for this project scope): Tanu Kumari - Backend & AI Engineer, Sanjay P N - Backend & Data Engineer, Diwakar R M - AI Engineer, Sivakarthick B - AI Engineer
 - Repository: https://github.com/sanjay-pn-goml/query-shift.git
 
 ## Business problem
 
-- Domain: Enterprise E-Commerce 
-- Intended user: Enterprise Data Migration Engineers Data Engineers, Database Administrators (DBAs), and Systems Modernization Architects
-- Current modernization pain: Enterprises are actively migrating mission-critical billing and order pipelines from legacy Oracle (11g/19c) databases to cloud-native PostgreSQL 16. Legacy Oracle SQL relies on procedural assumptions and deprecated syntax (such as legacy outer-join operators `(+)`, empty string `''` evaluating identically to `NULL`, and implicit date arithmetic). Traditional syntax transpilers and raw LLMs generate SQL that compiles and executes with exit code 0, but silently drops accounts with zero recent orders or miscalculates aggregated surcharges, triggering severe financial reconciliation and audit failures.
-- Business impact: Replaces weeks of error-prone manual dual-run testing with automated mathematical and multiset proof, eliminates migration risk, and guarantees zero silent data drift across dialect transitions.
+- Domain: Enterprise E-Commerce
+- Intended user: Data Engineers, DBAs, and Migration Engineers moving legacy database queries to modern platforms
+- Current modernization pain: Migrating analytical queries from Oracle (11g/19c) to PostgreSQL 16 is prone to silent data drift. Oracle has subtle dialect behaviors—such as old-style outer joins `(+)`, empty strings `''` evaluating as `NULL`, and implicit date-to-timestamp arithmetic. Standard transpilers and raw LLMs produce valid PostgreSQL SQL that executes with zero errors, but silently returns wrong numbers: dropping inactive accounts or corrupting aggregated metrics.
+- Business impact: Automates query verification by comparing row-level outputs and checking mathematical invariants in a local sandbox, catching silent data bugs before queries hit staging or production.
 
 ## Technical scope
 
-- Source platform and dialect: Oracle Database 11g/19c (PL/SQL SQL dialect: legacy `(+)` outer-join syntax, `NVL`/`NVL2`, `DECODE`, Oracle date/timestamp math)
-- Target platform and dialect: PostgreSQL 16 (ANSI SQL:2023: explicit `LEFT JOIN`, `COALESCE`, `CASE`, ISO-8601 timestamps, explicit `INTERVAL`)
-- Input format: Legacy Oracle SQL query text, Source and Target DDL schemas (`.sql`), Declarative Column/Type mapping (`.yaml`), and business invariant declarations
-- Output format: Target PostgreSQL SQL, dialect risk audit report, deterministic execution comparison report (multiset diff + invariant checks), and auditable escalation verdict (`PASS`, `CORRECTED`, `HUMAN_REVIEW`)
-- Execution environment: Local isolated DuckDB execution engine configured with PostgreSQL dialect compatibility, read-only AST enforcement, 5.0-second timeout, and 10,000-row execution limits
-- Model provider and model: Openai, gpt-4o-mini/gpt-4o
+- Source platform and dialect: Oracle 11g/19c (legacy `(+)` join syntax, `NVL`/`NVL2`, `DECODE`, date math)
+- Target platform and dialect: PostgreSQL 16 (explicit ANSI `LEFT JOIN`, `COALESCE`, `CASE`, explicit `INTERVAL`)
+- Input format: Legacy Oracle SQL, source and target DDL schemas (`.sql`), declarative column/type mapping (`.yaml`), and query invariants
+- Output format: Target PostgreSQL SQL, static risk tags, execution comparison report (multiset diff + invariants), and status (`PASS`, `CORRECTED`, `HUMAN_REVIEW`)
+- Execution environment: Isolated local DuckDB instance in PostgreSQL dialect mode, read-only AST guard, 5s timeout, 10,000-row cap
+- Model provider and model: OpenAI `gpt-4o-mini` / `gpt-4o`
 
 ## Schemas and data
 
 - Source schema:
-  - `CUSTOMERS`: Legacy customer master (`CUSTOMER_ID NUMBER PRIMARY KEY`, `EMAIL_ADDRESS VARCHAR2(255)`, `FULL_NAME VARCHAR2(255)`)
-  - `ORDERS`: Core transaction ledger (`ORDER_ID NUMBER PRIMARY KEY`, `ORDER_TMS TIMESTAMP`, `CUSTOMER_ID NUMBER`, `STORE_ID NUMBER`, `ORDER_STATUS VARCHAR2(20)`)
-  - `ORDER_ITEMS`: Line item billing (`ORDER_ID NUMBER`, `LINE_ITEM_ID NUMBER`, `PRODUCT_ID NUMBER`, `UNIT_PRICE NUMBER(10,2)`, `QUANTITY NUMBER`, `SURCHARGE_AMT NUMBER(8,2)`)
+  - `CUSTOMERS`: Customer master (`CUSTOMER_ID NUMBER PRIMARY KEY`, `EMAIL_ADDRESS VARCHAR2(255)`, `FULL_NAME VARCHAR2(255)`)
+  - `ORDERS`: Order ledger (`ORDER_ID NUMBER PRIMARY KEY`, `ORDER_TMS TIMESTAMP`, `CUSTOMER_ID NUMBER`, `STORE_ID NUMBER`, `ORDER_STATUS VARCHAR2(20)`)
+  - `ORDER_ITEMS`: Line items (`ORDER_ID NUMBER`, `LINE_ITEM_ID NUMBER`, `PRODUCT_ID NUMBER`, `UNIT_PRICE NUMBER(10,2)`, `QUANTITY NUMBER`, `SURCHARGE_AMT NUMBER(8,2)`)
 - Target schema:
-  - `customers`: Modern customer table (`customer_id BIGINT PRIMARY KEY`, `email_address VARCHAR(255)`, `full_name VARCHAR(255)`)
-  - `orders`: Modern transaction ledger (`order_id BIGINT PRIMARY KEY`, `ordered_at TIMESTAMP`, `customer_id BIGINT REFERENCES customers`, `store_id BIGINT`, `order_status VARCHAR(20)`)
-  - `order_items`: Line item billing (`order_id BIGINT REFERENCES orders`, `line_item_id BIGINT`, `product_id BIGINT`, `unit_price NUMERIC(10,2)`, `quantity INTEGER`, `surcharge_amount NUMERIC(8,2)`)
-- Schema-mapping approach: Explicit declarative YAML mapping (`schemas/schema_mapping.yaml`) specifying table transformations, column snake_case normalization, and precision type casting (`NUMBER` -> `BIGINT`/`NUMERIC`, `VARCHAR2` -> `VARCHAR`, Oracle `TIMESTAMP` -> ISO `TIMESTAMP`)
-- Data source: Curated representative benchmark dataset derived from Oracle Corporation's official open-source repository (`oracle-samples/db-sample-schemas/customer_orders`), scaled to 2,467 total rows (170 customers, 763 orders, 1,534 order items), augmented with 10 curated adversarial zero-order accounts, empty string status codes, and quarter-end boundary timestamps
-- Confirmation that data is synthetic, public, or approved: Confirmed. 100% public open-source benchmark data (licensed under Oracle Universal Permissive License) plus synthetic adversarial edge-case rows. Zero proprietary, confidential, or production customer PII.
+  - `customers`: (`customer_id BIGINT PRIMARY KEY`, `email_address VARCHAR(255)`, `full_name VARCHAR(255)`)
+  - `orders`: (`order_id BIGINT PRIMARY KEY`, `ordered_at TIMESTAMP`, `customer_id BIGINT REFERENCES customers`, `store_id BIGINT`, `order_status VARCHAR(20)`)
+  - `order_items`: (`order_id BIGINT REFERENCES orders`, `line_item_id BIGINT`, `product_id BIGINT`, `unit_price NUMERIC(10,2)`, `quantity INTEGER`, `surcharge_amount NUMERIC(8,2)`)
+- Schema-mapping approach: Declarative YAML mapping (`schemas/schema_mapping.yaml`) handling table renames, snake_case normalization, and type conversions (`NUMBER` to `BIGINT`/`NUMERIC`, Oracle `TIMESTAMP` to ISO `TIMESTAMP`)
+- Data source: Oracle's official open-source benchmark dataset (`oracle-samples/db-sample-schemas/customer_orders`), curated to 2,467 rows (170 customers, 763 orders, 1,534 order items), including 10 zero-order test accounts, empty-string statuses, and quarter-end boundary dates
+- Confirmation that data is synthetic, public, or approved: Confirmed. 100% public open-source data under Oracle UPL license plus synthetic edge-case rows. No production customer data or PII.
 
 ## Query cases
 
 | Case | Business purpose | Difficulty | Main semantic risks | Expected behavior or invariant |
 |---|---|---|---|---|
-| 1 | **Inactive & Dormant Customer Audit**: Identify all customers and count orders placed after the Q2 cutoff date (2021-06-01). | Hard | **Join Semantics & Silent Failure**: Oracle `c.CUSTOMER_ID = o.CUSTOMER_ID(+)` with date filter `o.ORDER_TMS(+) >= ...`. Naive LLM moves date filter into `WHERE`, silently dropping 13 dormant customers with zero orders (170 expected rows vs 157 actual rows). | Must preserve all 170 customers. Invariant: `Count(result) >= 170` and multiset row parity. |
-| 2 | **Monthly Surcharge Accrual & Status Fallback Audit**: Group order items by status and aggregate surcharges, defaulting unspecified statuses to `'STANDARD'`. | Medium | **NULL & Aggregation Semantics**: Oracle empty string `''` being treated as `NULL` (`NVL(ORDER_STATUS, 'STANDARD')`). In Postgres, `COALESCE(order_status, 'STANDARD')` fails because `''` is not NULL, grouping empty string orders into a separate blank group. | Empty strings must be mapped using `COALESCE(NULLIF(order_status, ''), 'STANDARD')`. Invariant: Exactly 4 status groups (`CANCELLED`, `COMPLETE`, `REFUNDED`, `STANDARD`). |
-| 3 | **Quarter-End Revenue & Order Valuation Schedule**: Aggregate quarterly revenue grouped by store up to the Q2 fiscal boundary (2021-06-30). | Medium | **Date/Time Semantics**: Oracle `TRUNC(ORDER_TMS, 'Q')` vs Postgres `date_trunc('quarter', ...)`; date cutoff `o.ORDER_TMS <= TO_DATE('2021-06-30')` truncates at `00:00:00` and silently drops orders placed on June 30th ($66.68 revenue loss). | Boundary orders placed on June 30 must not be omitted. Invariant: Sum of revenue matches reference baseline within $10^{-6}$ precision. |
+| 1 | **Inactive Customer Audit**: List all customers and count orders placed after the Q2 cutoff (2021-06-01). | Hard | **Join Semantics & Silent Failure**: Oracle `c.CUSTOMER_ID = o.CUSTOMER_ID(+)` with filter `o.ORDER_TMS(+) >= ...`. A naive translation moves the filter to `WHERE`, silently dropping 13 customers who placed 0 orders after the cutoff (170 expected rows vs 157 actual rows). | Must retain all 170 customers. Invariant: `Count(result) >= 170` and exact multiset row match. |
+| 2 | **Monthly Surcharge Aggregation**: Group order items by status and sum surcharges, defaulting empty statuses to `'STANDARD'`. | Medium | **NULL & Aggregation Semantics**: Oracle treats empty string `''` as `NULL`, so `NVL(ORDER_STATUS, 'STANDARD')` replaces it. In Postgres, `COALESCE(order_status, 'STANDARD')` misses `''` because empty strings are not NULL, creating a separate blank group. | Must use `COALESCE(NULLIF(order_status, ''), 'STANDARD')`. Invariant: Exactly 4 status groups (`CANCELLED`, `COMPLETE`, `REFUNDED`, `STANDARD`). |
+| 3 | **Quarter-End Revenue Report**: Aggregate quarterly revenue by store up to the Q2 boundary (2021-06-30). | Medium | **Date/Time Semantics**: Oracle `TRUNC(ORDER_TMS, 'Q')` vs Postgres `date_trunc('quarter', ...)`. Cutoff `o.ORDER_TMS <= TO_DATE('2021-06-30')` truncates at midnight `00:00:00`, silently omitting orders placed throughout June 30 ($66.68 revenue drift). | Must include all orders placed on June 30. Invariant: Total revenue matches reference sum within $10^{-6}$ precision. |
 
 ## Required risk coverage
 
-- Date or time semantics: Case 3 (Quarterly date truncation, timestamp boundary cutoffs, and implicit time-component truncation vs explicit `INTERVAL`/date limits)
-- NULL, type, or aggregation semantics: Case 2 (Oracle empty-string == `NULL` divergence, `NVL` vs `COALESCE(NULLIF(...))` translation, numeric aggregate rounding)
-- Join semantics: Case 1 (Outer join preservation; preventing accidental inner join degradation when predicates target the right-hand table)
-- Silent executable failure: Case 1 (The query executes with 0 syntax errors, but returns 157 rows instead of 170 because 13 dormant accounts with no orders are silently omitted by a misplaced `WHERE` clause)
+- Date or time semantics: Case 3 (Quarterly date truncation, midnight timestamp truncation vs explicit day intervals)
+- NULL, type, or aggregation semantics: Case 2 (Oracle empty-string as NULL vs Postgres empty string, `NVL` vs `COALESCE(NULLIF(...))`)
+- Join semantics: Case 1 (Preserving outer joins; preventing accidental inner-join conversion when predicates target the joined table)
+- Silent executable failure: Case 1 (The query executes with 0 syntax errors, but returns 157 rows instead of 170 because 13 dormant accounts are silently omitted by a misplaced `WHERE` clause)
 
 ## Validation plan
 
-- Authoritative baseline: Deterministic reference outputs computed from the source queries executed against our curated Oracle test double (`queryshift_oracle.duckdb`) containing 2,467 rows
-- Result-comparison method: Multiset row equivalence (order-agnostic, duplicate-preserving count hash), column-name case-insensitive normalization, and floating-point numeric tolerance ($10^{-6}$) via `src/validator.py`
+- Authoritative baseline: Deterministic reference outputs generated by running the source queries on the curated Oracle test double (`queryshift_oracle.duckdb`, 2,467 rows)
+- Result-comparison method: Multiset row equivalence (order-agnostic, duplicate-preserving multiset count), case-insensitive column matching, and numeric rounding tolerance ($10^{-6}$) via `src/validator.py`
 - Invariants:
-  1. Ledger & Revenue conservation: Sum of revenue == Reference Total
-  2. Dormancy conservation: Output count >= 170 (must retain all 13 customers with 0 orders)
-  3. No unintended NULL or blank string propagation in non-nullable categorical metrics
+  1. Revenue conservation: Sum of revenue matches reference total
+  2. Account conservation: Row count >= 170 (all 13 zero-order customers retained)
+  3. Categorical sanity: No blank string or unexpected NULL status groups
 - Adversarial test rows:
-  - 10 customers (IDs 161–170) with exact zero placed orders
+  - 10 customers (IDs 161–170) with 0 placed orders
   - Order #6 with empty string `''` status code
-  - Order #11 on quarter boundary timestamp (`2021-06-30 23:59:59.000`)
-  - Precision surcharge decimals (`0.025` rate with `1.00` minimums)
-- Failure and escalation behavior: If validation fails, capture the exact failing row diff, classify error type (Syntax, Row Count Mismatch, Invariant Breach), and route to self-healing agent loop. If unresolved after 3 bounded retries, generate a Human Review Audit 
+  - Order #11 on quarter boundary (`2021-06-30 23:59:59.000`)
+  - Fractional surcharge calculation (`price * qty * 0.025` with `1.00` floor)
+- Failure and escalation behavior: If validation fails, extract the failing row diff, identify error type (syntax error, row count delta, invariant failure), and feed back into the repair loop. If unresolved after 3 attempts, output a human-review dossier.
 
 ## Agentic workflow
 
 - Model-assisted decisions:
-  1. Semantic Risk Extraction (identifying `(+)`, `NVL`, date math in query AST)
-  2. Dialect Mapping & Target SQL Synthesis (`gpt-4o-mini`)
-  3. Mismatch Diagnosis (analyzing why target returned 157 rows instead of 170 based on validator diffs)
+  1. Static risk identification (`(+)`, `NVL`, date math patterns in query)
+  2. Target SQL synthesis (`gpt-4o-mini` / `gpt-4o`)
+  3. Mismatch diagnosis (explaining why candidate returned 157 rows instead of 170 using diff evidence)
 - Deterministic tools:
-  1. SQL AST Parser / Pattern Guards (`sqlglot` / regex read-only enforcers)
-  2. Sandboxed DuckDB Execution Engine (read-only, bounded resources, 5s timeout)
-  3. Deterministic Multiset & Invariant Comparator (`src/validator.py`)
-- Maximum correction attempts: Exactly 3 bounded attempts
+  1. Read-only SQL safety guard (`src/database.py`)
+  2. Sandboxed DuckDB execution engine (5s timeout, isolated memory)
+  3. Deterministic multiset comparator (`src/validator.py`)
+- Maximum correction attempts: 3 bounded attempts
 - Human-review trigger:
-  - Persistent invariant violation after 3 attempts
-  - Ambiguous legacy business intent (e.g. unspecified timezone offset)
-  - Schema mapping conflict (missing mandatory target column)
+  - Mismatch persists after 3 repair attempts
+  - Ambiguous business intent (e.g. missing timezone specifications)
+  - Missing column in target schema mapping
 
 ## Scope boundaries
 
-- Included: Single-query DML/SELECT transformations, Oracle-to-PostgreSQL dialect translations, deterministic multiset validation, automated self-correction, and audit trail generation
-- Explicitly excluded: Stored procedures/PL-SQL packages (`CREATE PROCEDURE`), recursive triggers, DDL migration/table creation on live databases, and network-connected live databases
-- Known platform limitations: DuckDB serves as our execution sandbox and test double for PostgreSQL ANSI dialect; certain proprietary Oracle-only internal C-extensions are substituted with deterministic SQL standard equivalents
+- Included: Single-query SELECT transformations, Oracle-to-PostgreSQL translations, deterministic multiset validation, automated self-correction, and audit reports
+- Explicitly excluded: Stored procedures/PL-SQL packages (`CREATE PROCEDURE`), recursive triggers, live DDL migrations, and live database connections
+- Known platform limitations: DuckDB acts as the local execution double for PostgreSQL ANSI dialect; proprietary Oracle C-extensions are mapped to standard SQL equivalents
 
 ## Friday checkpoint
 
-A pipeline that takes Case 1 (the Inactive Customer query with the `(+)` outer join risk), translates it to PostgreSQL, runs deterministic validation against our DuckDB database, demonstrates detection of the silent failure, automatically heals the query, and verifies row-count parity.
+A working pipeline that takes Case 1 (the Inactive Customer query with the `(+)` outer join risk), translates it to PostgreSQL, runs deterministic validation against our DuckDB database, demonstrates detection of the silent failure (157 rows vs 170 rows), automatically heals the query, and verifies row-count parity.
 
 ## Organizer decision
 
