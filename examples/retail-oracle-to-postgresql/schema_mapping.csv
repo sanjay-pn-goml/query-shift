@@ -1,0 +1,7 @@
+source_table,source_column,target_table,target_column
+CUST_MST,CUST_ID,customers,customer_id
+CUST_MST,CUST_NM,customers,customer_name
+ORD_HDR,ORD_ID,orders,order_id
+ORD_HDR,CUST_ID,orders,customer_id
+ORD_HDR,ORD_DT,orders,ordered_at
+ORD_HDR,AMT,orders,amount

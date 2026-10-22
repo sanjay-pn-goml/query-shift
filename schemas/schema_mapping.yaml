@@ -1,0 +1,30 @@
+version: 1
+source_dialect: oracle
+target_dialect: postgresql
+
+tables:
+  CUSTOMERS:
+    target: customers
+    columns:
+      CUSTOMER_ID: { target: customer_id, type: BIGINT }
+      EMAIL_ADDRESS: { target: email_address, type: VARCHAR(255) }
+      FULL_NAME: { target: full_name, type: VARCHAR(255) }
+
+  ORDERS:
+    target: orders
+    columns:
+      ORDER_ID: { target: order_id, type: BIGINT }
+      ORDER_TMS: { target: ordered_at, type: TIMESTAMPTZ }
+      CUSTOMER_ID: { target: customer_id, type: BIGINT }
+      STORE_ID: { target: store_id, type: BIGINT }
+      ORDER_STATUS: { target: order_status, type: VARCHAR(20) }
+
+  ORDER_ITEMS:
+    target: order_items
+    columns:
+      ORDER_ID: { target: order_id, type: BIGINT }
+      LINE_ITEM_ID: { target: line_item_id, type: BIGINT }
+      PRODUCT_ID: { target: product_id, type: BIGINT }
+      UNIT_PRICE: { target: unit_price, type: NUMERIC(10,2) }
+      QUANTITY: { target: quantity, type: INTEGER }
+      SURCHARGE_AMT: { target: surcharge_amount, type: NUMERIC(8,2) }

@@ -1,0 +1,28 @@
+# Secrets and environment files (NEVER COMMIT)
+.env
+.env.*
+.env.local
+!.env.example
+
+# Python virtual environment and caches
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Databases and local runtime data
+*.duckdb
+*.duckdb.wal
+queryshift.duckdb
+queryshift_oracle.duckdb
+data_raw/
+
+# OS-specific metadata
+.DS_Store
+Thumbs.db
+
+# Submission artifacts
+submission/

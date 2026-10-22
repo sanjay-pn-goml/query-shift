@@ -1,0 +1,28 @@
+{
+  "challenge": "QueryShift - Generic Agentic SQL Modernization",
+  "minimum_query_cases": 3,
+  "required_risk_categories": [
+    "date_or_time_semantics",
+    "null_type_or_aggregation_semantics",
+    "join_semantics",
+    "silent_executable_failure"
+  ],
+  "required_capabilities": [
+    "legacy_query_analysis",
+    "schema_mapping",
+    "target_sql_generation",
+    "deterministic_validation",
+    "bounded_correction_or_human_escalation",
+    "auditable_explanation"
+  ],
+  "data_policy": "synthetic, public, or explicitly approved data only",
+  "contract_deadline": "2026-10-23T11:00:00+05:30",
+  "feature_freeze": "2026-10-26T15:00:00+05:30",
+  "submission_deadline": "2026-10-26T17:00:00+05:30",
+  "comparison_defaults": {
+    "row_order": "ignored",
+    "duplicates": "preserved as a multiset",
+    "nulls": "NULL equals NULL only",
+    "numeric_precision": "rounded to 6 decimal places"
+  }
+}
