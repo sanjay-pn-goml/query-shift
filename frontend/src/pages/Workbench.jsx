@@ -1,6 +1,35 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import SqlEditor from '../components/SqlEditor'
+import TranslationNotes from '../components/TranslationNotes'
+import { formatTranslationNotes } from '../utils/translationNotes'
+import { parseTranslationExplanation } from '../components/TranslationNotes'
+
+const PIPELINE_INDEX = { idle: -1, plan: 0, act: 1, review: 2, measure: 3, heal: 4, done: 5, escalated: 5 }
+
+function pipelineStepClass(stepKey, currentStep) {
+  const cur = PIPELINE_INDEX[currentStep] ?? -1
+  if (stepKey === 'finish') {
+    if (currentStep === 'done') return 'wb-pipeline-step is-complete'
+    if (currentStep === 'escalated') return 'wb-pipeline-step is-failed'
+    return 'wb-pipeline-step'
+  }
+  const i = PIPELINE_INDEX[stepKey]
+  if (cur === i) return 'wb-pipeline-step is-active'
+  if (cur > i) return 'wb-pipeline-step is-complete'
+  return 'wb-pipeline-step'
+}
+
+function logTagClassName(tag) {
+  const t = String(tag || '').toUpperCase()
+  if (t === 'SCAN') return 'wb-log-tag wb-log-tag--scan'
+  if (t === 'LLM') return 'wb-log-tag wb-log-tag--llm'
+  if (t === 'PROOF') return 'wb-log-tag wb-log-tag--proof'
+  if (['DIAGNOSE', 'PAUSE', 'PREFLIGHT', 'HUMAN', 'APPROVE'].includes(t)) return 'wb-log-tag wb-log-tag--warn'
+  if (t === 'FATAL') return 'wb-log-tag wb-log-tag--bad'
+  if (t === 'DONE') return 'wb-log-tag wb-log-tag--ok'
+  return 'wb-log-tag'
+}
 
 const DEFAULT_CASES = [
   {
@@ -9,7 +38,7 @@ const DEFAULT_CASES = [
     oracle_sql: '',
     reference_sql: '',
     business_intent: "Modernize and execute custom Oracle SQL in the DuckDB sandbox (2,467 records).",
-    risk_hint: "Custom Mode: AST risks analyzed & candidate executed live against DuckDB."
+    risk_hint: "Custom Mode: SQLGlot + dialect scan, then LLM translate; proof in DuckDB."
   },
   {
     id: 'case1',
@@ -78,75 +107,6 @@ ORDER BY o.store_id, fiscal_quarter;`,
     business_intent: "Aggregate quarterly revenue by store up to end-of-Q2 2021. Must include ALL orders placed on June 30 (including 23:59:59). Revenue invariant: total must match reference sum to within $0.01.",
     risk_hint: "<= TO_DATE('2021-06-30') truncates at midnight -> $66.68 revenue drift."
   },
-  {
-    id: 'case4',
-    title: 'Case 4 — Store Channel Performance (DECODE Trap)',
-    oracle_sql: `SELECT DECODE(o.store_id, 1, 'FLAGSHIP_STORE', 2, 'ONLINE_STORE', 'SECONDARY_OUTLET') AS store_channel,
-       COUNT(DISTINCT o.order_id) AS total_orders,
-       ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_sales
-FROM   orders o
-JOIN   order_items oi ON o.order_id = oi.order_id
-GROUP BY DECODE(o.store_id, 1, 'FLAGSHIP_STORE', 2, 'ONLINE_STORE', 'SECONDARY_OUTLET')
-ORDER BY gross_sales DESC;`,
-    reference_sql: `SELECT CASE 
-         WHEN o.store_id = 1 THEN 'FLAGSHIP_STORE'
-         WHEN o.store_id = 2 THEN 'ONLINE_STORE'
-         ELSE 'SECONDARY_OUTLET'
-       END AS store_channel,
-       COUNT(DISTINCT o.order_id) AS total_orders,
-       ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_sales
-FROM   orders o
-JOIN   order_items oi ON o.order_id = oi.order_id
-GROUP BY CASE 
-           WHEN o.store_id = 1 THEN 'FLAGSHIP_STORE'
-           WHEN o.store_id = 2 THEN 'ONLINE_STORE'
-           ELSE 'SECONDARY_OUTLET'
-         END
-ORDER BY gross_sales DESC;`,
-    business_intent: "Classify stores into business channels using Oracle DECODE and calculate aggregate sales.",
-    risk_hint: "Oracle DECODE is proprietary; in PostgreSQL this maps to standard ANSI CASE WHEN expressions."
-  },
-  {
-    id: 'case5',
-    title: 'Case 5 — Top-5 Stores by Gross Revenue (ROWNUM Top-N)',
-    oracle_sql: `SELECT * FROM (
-    SELECT o.store_id,
-           ROUND(SUM(oi.unit_price * oi.quantity), 2) AS store_revenue
-    FROM   orders o
-    JOIN   order_items oi ON o.order_id = oi.order_id
-    GROUP BY o.store_id
-    ORDER BY store_revenue DESC
-) WHERE ROWNUM <= 5;`,
-    reference_sql: `SELECT o.store_id,
-       ROUND(SUM(oi.unit_price * oi.quantity), 2) AS store_revenue
-FROM   orders o
-JOIN   order_items oi ON o.order_id = oi.order_id
-GROUP BY o.store_id
-ORDER BY store_revenue DESC
-LIMIT 5;`,
-    business_intent: "Identify top 5 revenue-generating store locations.",
-    risk_hint: "Oracle ROWNUM <= 5 filters rows during generation; in PostgreSQL this maps to ORDER BY ... LIMIT 5."
-  },
-  {
-    id: 'case6',
-    title: 'Case 6 — 30-Day Campaign Order Volume (Date Math)',
-    oracle_sql: `SELECT o.store_id,
-       COUNT(DISTINCT o.order_id) AS orders_in_window
-FROM   orders o
-WHERE  o.ordered_at >= TO_DATE('2021-03-01', 'YYYY-MM-DD')
-  AND  o.ordered_at <  TO_DATE('2021-03-01', 'YYYY-MM-DD') + 30
-GROUP BY o.store_id
-ORDER BY o.store_id;`,
-    reference_sql: `SELECT o.store_id,
-       COUNT(DISTINCT o.order_id) AS orders_in_window
-FROM   orders o
-WHERE  o.ordered_at >= TIMESTAMP '2021-03-01 00:00:00'
-  AND  o.ordered_at <  TIMESTAMP '2021-03-01 00:00:00' + INTERVAL '30 days'
-GROUP BY o.store_id
-ORDER BY o.store_id;`,
-    business_intent: "Count orders placed in a 30-day campaign starting on March 1, 2021 by store.",
-    risk_hint: "Oracle allows date + integer (days); in PostgreSQL this requires explicit + INTERVAL '30 days'."
-  }
 ]
 
 export default function Workbench() {
@@ -174,9 +134,34 @@ export default function Workbench() {
   const [candidateExplanation, setCandidateExplanation] = useState('')
   const [validationResult, setValidationResult] = useState(null)
   const [decision, setDecision] = useState(null)
+  const [validationSummary, setValidationSummary] = useState('')
   const [dossier, setDossier] = useState(null)
   const [humanHint, setHumanHint] = useState('')
   const [attemptCount, setAttemptCount] = useState(0)
+  const [attemptHistory, setAttemptHistory] = useState([])
+  const [invariantCount, setInvariantCount] = useState(5)
+  const [editedCandidateSql, setEditedCandidateSql] = useState('')
+  const [runId, setRunId] = useState(null)
+  const [preflightOpen, setPreflightOpen] = useState(false)
+  const [preflightQuestions, setPreflightQuestions] = useState([])
+  const [preflightAnswers, setPreflightAnswers] = useState({})
+  const [approvalOpen, setApprovalOpen] = useState(false)
+  const [approvalDraftSql, setApprovalDraftSql] = useState('')
+  const [approvalExplanation, setApprovalExplanation] = useState('')
+  const [approvalAttempt, setApprovalAttempt] = useState(1)
+  const [approvalRiskHighlights, setApprovalRiskHighlights] = useState([])
+  const [approvalOptions, setApprovalOptions] = useState([])
+  const [candidateMeasurements, setCandidateMeasurements] = useState([])
+  const [multiCandidateMode, setMultiCandidateMode] = useState(true)
+
+  const approvalNotesFormatted = useMemo(
+    () => formatTranslationNotes(approvalExplanation),
+    [approvalExplanation],
+  )
+  const approvalNotesParsed = useMemo(
+    () => parseTranslationExplanation(approvalExplanation),
+    [approvalExplanation],
+  )
 
   // Auto-scroll logs
   useEffect(() => {
@@ -184,6 +169,15 @@ export default function Workbench() {
       logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight
     }
   }, [logs])
+
+  useEffect(() => {
+    fetch('/api/invariants')
+      .then((r) => r.ok ? r.json() : null)
+      .then((data) => {
+        if (data?.count != null) setInvariantCount(data.count)
+      })
+      .catch(() => {})
+  }, [])
 
   const handleSelectCase = (e) => {
     const caseId = e.target.value
@@ -210,7 +204,54 @@ export default function Workbench() {
       setSelectedCaseId('custom')
       setReferenceSql('')
       setBusinessIntent('Modernize and execute custom Oracle SQL in the DuckDB sandbox (2,467 records).')
-      setRiskHint('Custom Mode: AST risks analyzed & candidate executed live against DuckDB.')
+      setRiskHint('Custom Mode: SQLGlot + dialect scan, then LLM translate; proof in DuckDB.')
+    }
+  }
+
+  const selectedCaseTitle = () =>
+    DEFAULT_CASES.find((c) => c.id === selectedCaseId)?.title || selectedCaseId
+
+  const downloadParityReport = async () => {
+    if (!oracleSql.trim()) return
+    try {
+      const response = await fetch('/api/modernize/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          run_id: runId,
+          case_id: selectedCaseId,
+          case_title: selectedCaseTitle(),
+          oracle_sql: oracleSql,
+          reference_sql: referenceSql,
+          target_sql: candidateSql || editedCandidateSql,
+          candidate_sql: candidateSql || editedCandidateSql,
+          business_intent: businessIntent,
+          explanation: candidateExplanation,
+          outcome: decision?.outcome || (validationResult?.passed ? 'PASS' : 'UNKNOWN'),
+          passed: Boolean(decision?.passed ?? validationResult?.passed),
+          proof_gap: Boolean(validationResult?.proof_gap || dossier?.proof_gap),
+          needs_human_review: Boolean(decision && !decision.passed),
+          attempts: decision?.attempts || attemptCount || 1,
+          validation_summary: validationSummary,
+          summary: validationSummary,
+          risk_flags: riskFlags,
+          validation: validationResult,
+          dossier,
+          attempt_history: attemptHistory,
+          candidate_measurements: candidateMeasurements,
+        }),
+      })
+      if (!response.ok) throw new Error(await response.text())
+      const data = await response.json()
+      const blob = new Blob([data.markdown], { type: 'text/markdown;charset=utf-8' })
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = data.filename || 'parity-report.md'
+      link.click()
+      URL.revokeObjectURL(link.href)
+      appendLog('DONE', 'Comprehensive parity report downloaded.', 'ok')
+    } catch (err) {
+      appendLog('FATAL', `Report export failed: ${err.message}`, 'bad')
     }
   }
 
@@ -221,9 +262,22 @@ export default function Workbench() {
     setCandidateExplanation('')
     setValidationResult(null)
     setDecision(null)
+    setValidationSummary('')
     setDossier(null)
     setHumanHint('')
     setAttemptCount(0)
+    setAttemptHistory([])
+    setEditedCandidateSql('')
+    setRunId(null)
+    setPreflightOpen(false)
+    setPreflightQuestions([])
+    setPreflightAnswers({})
+    setApprovalOpen(false)
+    setApprovalDraftSql('')
+    setApprovalExplanation('')
+    setApprovalRiskHighlights([])
+    setApprovalOptions([])
+    setCandidateMeasurements([])
     setTargetViewMode('candidate')
     setActiveEvidenceTab('proof')
     setCurrentStep('idle')
@@ -234,15 +288,38 @@ export default function Workbench() {
     setLogs(prev => [...prev, { time, tag, message, type }])
   }
 
-  const runModernization = async () => {
-    if (isRunning || !oracleSql.trim()) return
+  const consumeSseStream = async (response) => {
+    if (!response.ok) {
+      throw new Error(`HTTP Error: ${response.statusText}`)
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop()
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          const dataStr = line.slice(6).trim()
+          if (!dataStr) continue
+          try {
+            handleStreamEvent(JSON.parse(dataStr))
+          } catch (err) {
+            console.error('SSE JSON parse error:', err, dataStr)
+          }
+        }
+      }
+    }
+  }
+
+  const executeModernize = async (preflightAck = false, answers = {}) => {
     setIsRunning(true)
-    resetState()
     setCurrentStep('plan')
-
-    appendLog('INIT', 'QueryShift LangGraph engine initialized', 'info')
-    appendLog('SANDBOX', 'Loaded DuckDB enterprise benchmark (2,467 records)', 'info')
-
+    appendLog('INIT', 'Parity pipeline ready (LangGraph)', 'info')
+    appendLog('SANDBOX', 'DuckDB test database loaded (2,467 rows) — proof runs here, not on Oracle prod', 'info')
     try {
       const response = await fetch('/api/modernize', {
         method: 'POST',
@@ -253,39 +330,12 @@ export default function Workbench() {
           business_intent: businessIntent,
           source_dialect: 'oracle',
           target_dialect: 'postgres',
-        })
+          preflight_acknowledged: preflightAck,
+          preflight_answers: answers,
+          multi_candidate: multiCandidateMode,
+        }),
       })
-
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.statusText}`)
-      }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop()
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataStr = line.slice(6).trim()
-            if (!dataStr) continue
-            try {
-              const event = JSON.parse(dataStr)
-              handleStreamEvent(event)
-            } catch (err) {
-              console.error('SSE JSON parse error:', err, dataStr)
-            }
-          }
-        }
-      }
-
+      await consumeSseStream(response)
     } catch (err) {
       appendLog('FATAL', err.message, 'bad')
       setCurrentStep('idle')
@@ -294,60 +344,177 @@ export default function Workbench() {
     }
   }
 
+  const runModernization = async () => {
+    if (isRunning || !oracleSql.trim()) return
+    resetState()
+    try {
+      const pfRes = await fetch('/api/modernize/preflight', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oracle_sql: oracleSql, business_intent: businessIntent }),
+      })
+      if (pfRes.ok) {
+        const pf = await pfRes.json()
+        if (pf.required && pf.questions?.length) {
+          setPreflightQuestions(pf.questions)
+          const defaults = {}
+          pf.questions.forEach((q) => { defaults[q.id] = q.default || '' })
+          setPreflightAnswers(defaults)
+          setPreflightOpen(true)
+          appendLog('PREFLIGHT', 'Confirmation required before translation.', 'warn')
+          return
+        }
+      }
+    } catch {
+      /* proceed without preflight API */
+    }
+    await executeModernize(true, {})
+  }
+
+  const confirmPreflightAndRun = async () => {
+    setPreflightOpen(false)
+    await executeModernize(true, preflightAnswers)
+  }
+
   const runHumanGuidedRetry = async () => {
     if (isRunning || !humanHint.trim()) return
     setIsRunning(true)
 
     appendLog('HUMAN', `Human reviewer injected guidance: "${humanHint}"`, 'warn')
-    appendLog('ACT', `LangGraph ActNode: Attempt ${attemptCount + 1} (Guided Retry)...`, 'info')
+    appendLog('LLM', `Guided retry translate (attempt ${attemptCount + 1})…`, 'info')
     setCurrentStep('act')
 
     try {
-      const response = await fetch('/api/modernize/retry', {
+      const url = runId
+        ? `/api/modernize/${runId}/steer`
+        : '/api/modernize/retry'
+      const body = runId
+        ? { human_hint: humanHint }
+        : {
+            oracle_sql: oracleSql,
+            reference_sql: referenceSql,
+            business_intent: businessIntent,
+            human_hint: humanHint,
+            history_count: attemptCount || 3,
+            attempt_history: attemptHistory,
+          }
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      await consumeSseStream(response)
+    } catch (err) {
+      appendLog('FATAL', err.message, 'bad')
+      setCurrentStep('idle')
+    } finally {
+      setIsRunning(false)
+    }
+  }
+
+  const runValidateOnly = async () => {
+    const sql = (editedCandidateSql || candidateSql).trim()
+    if (isRunning || !sql || !oracleSql.trim()) return
+    setIsRunning(true)
+    appendLog('PROOF', 'Re-running your edited SQL in DuckDB (compare only, no LLM)...', 'warn')
+    try {
+      const response = await fetch('/api/modernize/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           oracle_sql: oracleSql,
           reference_sql: referenceSql,
           business_intent: businessIntent,
-          human_hint: humanHint,
-          history_count: attemptCount || 3,
-        })
+          candidate_sql: sql,
+        }),
       })
-
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.statusText}`)
+      if (!response.ok) throw new Error(response.statusText)
+      const data = await response.json()
+      setCandidateSql(sql)
+      setValidationResult({
+        passed: data.passed,
+        expected_rows: data.expected_rows,
+        actual_rows: data.actual_rows,
+        total_missing: data.total_missing,
+        total_extra: data.total_extra,
+        message: data.error || data.validation?.message,
+        proof_gap: data.proof_gap,
+        invariant_results: data.invariant_results,
+      })
+      if (data.passed) {
+        setCurrentStep('done')
+        setDecision({ passed: true, attempts: attemptCount || 1, outcome: data.outcome })
+        appendLog('PROOF', `Your edit verified: ${data.actual_rows} rows match reference.`, 'ok')
+      } else {
+        setCurrentStep('escalated')
+        appendLog('PROOF', data.error || 'Validation failed after your edit.', 'bad')
       }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop()
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataStr = line.slice(6).trim()
-            if (!dataStr) continue
-            try {
-              const event = JSON.parse(dataStr)
-              handleStreamEvent(event)
-            } catch (err) {
-              console.error('SSE JSON parse error:', err, dataStr)
-            }
-          }
-        }
-      }
-
     } catch (err) {
       appendLog('FATAL', err.message, 'bad')
-      setCurrentStep('idle')
+    } finally {
+      setIsRunning(false)
+    }
+  }
+
+  const openApprovalFromPayload = (payload) => {
+    if (payload.run_id) setRunId(payload.run_id)
+    const sql = payload.candidate_sql || ''
+    setApprovalDraftSql(sql)
+    setApprovalExplanation(payload.explanation || '')
+    setApprovalAttempt(payload.attempt_number ?? payload.attempt ?? attemptCount ?? 1)
+    setApprovalRiskHighlights(payload.risk_flags || [])
+    setApprovalOptions(payload.candidate_options || [])
+    setCandidateSql(sql)
+    setEditedCandidateSql(sql)
+    if (payload.explanation) setCandidateExplanation(payload.explanation)
+    setCurrentStep('review')
+    setApprovalOpen(true)
+  }
+
+  const cancelApproval = () => {
+    setApprovalOpen(false)
+    setCurrentStep('idle')
+    appendLog('APPROVE', 'Approval cancelled — sandbox proof was not run.', 'warn')
+  }
+
+  const approveAndRunProof = async () => {
+    const sql = approvalDraftSql.trim()
+    if (!runId || !sql) return
+    setApprovalOpen(false)
+    setCandidateSql(sql)
+    setEditedCandidateSql(sql)
+    setIsRunning(true)
+    setCurrentStep('measure')
+    appendLog('APPROVE', `Approved candidate SQL (attempt ${approvalAttempt}) — running read-only proof…`, 'ok')
+    try {
+      const response = await fetch(`/api/modernize/${runId}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidate_sql: sql }),
+      })
+      await consumeSseStream(response)
+    } catch (err) {
+      appendLog('FATAL', err.message, 'bad')
+      setCurrentStep('review')
+      setApprovalOpen(true)
+    } finally {
+      setIsRunning(false)
+    }
+  }
+
+  const selectCandidate = async (index) => {
+    if (!runId || isRunning) return
+    setIsRunning(true)
+    appendLog('APPROVE', `Selected translation candidate #${index + 1} for re-measure...`, 'warn')
+    try {
+      const response = await fetch(`/api/modernize/${runId}/select-candidate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidate_index: index }),
+      })
+      await consumeSseStream(response)
+    } catch (err) {
+      appendLog('FATAL', err.message, 'bad')
     } finally {
       setIsRunning(false)
     }
@@ -357,61 +524,233 @@ export default function Workbench() {
     const { type, payload } = event
 
     switch (type) {
+      case 'run_started':
+        if (payload.run_id) setRunId(payload.run_id)
+        break
+
+      case 'run_paused':
+        if (payload.reason === 'awaiting_steward_approval') {
+          appendLog('PAUSE', 'Pipeline paused — review proposed PostgreSQL before sandbox execution.', 'warn')
+        } else {
+          appendLog('PAUSE', `Run ${payload.run_id} paused — awaiting approval.`, 'warn')
+        }
+        break
+
+      case 'awaiting_steward_approval':
+        openApprovalFromPayload(payload)
+        appendLog(
+          'APPROVE',
+          `Attempt ${payload.attempt_number || attemptCount}: proposed SQL ready (not executed until you approve).`,
+          'warn',
+        )
+        break
+
+      case 'run_awaiting_approval':
+        break
+
+      case 'run_resumed':
+        if (payload.steward_approved) {
+          appendLog('PROOF', 'Executing approved SQL in DuckDB sandbox…', 'info')
+        }
+        break
+
+      case 'preflight_required':
+        setPreflightQuestions(payload.questions || [])
+        setPreflightOpen(true)
+        break
+
+      case 'preflight_halt':
+        setCurrentStep('escalated')
+        setDecision({ passed: false, outcome: 'PREFLIGHT_REQUIRED' })
+        appendLog('PREFLIGHT', 'Pipeline halted until business intent is confirmed.', 'warn')
+        break
+
+      case 'candidate_comparison':
+        setCandidateMeasurements(payload.candidates || [])
+        setActiveEvidenceTab('dossier')
+        appendLog('MULTI', `Compared ${payload.candidates?.length || 0} translation candidates.`, 'info')
+        break
+
+      case 'plan_start':
+        setCurrentStep('plan')
+        appendLog('SCAN', 'Starting static analysis…', 'info')
+        break
+
+      case 'plan_risks':
       case 'plan':
         setCurrentStep('act')
         setRiskFlags(payload.risk_flags || [])
-        appendLog('PLAN', 'LangGraph plan_node: running AST risk analysis', 'info')
-        if (payload.risks && payload.risks.length > 0) {
-          appendLog('AST', `Found ${payload.risks.length} pre-flight hazards: ${payload.risks.join(', ')}`, 'warn')
+        appendLog(
+          'SCAN',
+          payload.scan_engine || 'Static analysis (SQLGlot + dialect rules) — no LLM',
+          'info',
+        )
+        {
+          const src = payload.flag_sources
+          if (src && (src.rules > 0 || src.sqlglot > 0)) {
+            appendLog(
+              'SCAN',
+              `Flag sources: ${src.rules} dialect rule(s), ${src.sqlglot} SQLGlot`,
+              'info',
+            )
+          }
+          if (payload.has_transpile_preview) {
+            appendLog('SCAN', 'SQLGlot naive transpile preview available for LLM context', 'info')
+          }
+        }
+        const titles = payload.risk_titles || payload.risks || []
+        if (titles.length > 0) {
+          appendLog('SCAN', `Migration risks (${titles.length}): ${titles.join(', ')}`, 'warn')
         } else {
-          appendLog('AST', 'Zero critical AST hazards detected in source SQL.', 'ok')
+          appendLog('SCAN', 'No migration risks flagged in source SQL.', 'ok')
         }
         break
 
+      case 'act_start':
       case 'act':
-        setCurrentStep('measure')
-        setAttemptCount(payload.attempt)
-        setCandidateSql(payload.candidate_sql || '')
-        setCandidateExplanation(payload.explanation || '')
-        appendLog('ACT', `LangGraph act_node: Attempt ${payload.attempt} (Synthesizing PostgreSQL SQL)...`, 'info')
+        setCurrentStep('act')
+        const att = payload.attempt_number ?? payload.attempt ?? attemptCount
+        setAttemptCount(att)
+        if (payload.candidate_sql) {
+          setCandidateSql(payload.candidate_sql)
+          setEditedCandidateSql(payload.candidate_sql)
+        }
+        if (payload.explanation) setCandidateExplanation(payload.explanation)
+        if (payload.multi_candidate) {
+          appendLog('LLM', `Generating ${payload.candidate_options?.length || 3} candidates (attempt ${att}) — model step`, 'info')
+        } else {
+          appendLog('LLM', `Generating PostgreSQL SQL (attempt ${att}) — model step, guided by scan`, 'info')
+        }
         break
 
-      case 'measure':
-        setValidationResult(payload.validation)
-        if (payload.validation?.passed) {
+      case 'measure_completed':
+      case 'measure': {
+        const validation = payload.validation || {
+          passed: payload.passed,
+          expected_rows: payload.expected_rows,
+          actual_rows: payload.actual_rows,
+          total_missing: payload.total_missing,
+          total_extra: payload.total_extra,
+          message: payload.validation_message || payload.error,
+          proof_gap: payload.proof_gap,
+          invariant_results: payload.invariant_results,
+        }
+        setValidationResult(validation)
+        if (payload.candidate_risk_flags?.length) {
+          setRiskFlags((prev) => {
+            const merged = [...prev]
+            for (const f of payload.candidate_risk_flags) {
+              if (!merged.some((m) => m.title === f.title)) merged.push(f)
+            }
+            return merged
+          })
+        }
+        const attN = payload.attempt_number ?? attemptCount
+        if (!validation.passed && payload.candidate_sql) {
+          setAttemptHistory((prev) => [
+            ...prev,
+            {
+              attempt_number: attN,
+              candidate_sql: payload.candidate_sql,
+              error: payload.error || validation.message || 'Validation mismatch',
+              total_missing: payload.total_missing ?? 0,
+              total_extra: payload.total_extra ?? 0,
+              missing_rows: payload.missing_rows_sample || [],
+              extra_rows: payload.extra_rows_sample || [],
+            },
+          ])
+        }
+        appendLog('PROOF', payload.proof_engine || 'DuckDB execute + row comparison — no LLM', 'info')
+        if (payload.candidate_risk_flags?.length) {
+          appendLog(
+            'SCAN',
+            `Candidate SQL lint (SQLGlot): ${payload.candidate_risk_flags.length} issue(s) flagged`,
+            'warn',
+          )
+        }
+        if (validation.passed) {
           setCurrentStep('done')
-          appendLog('MEASURE', `Parity verified on Attempt ${payload.attempt}: Exact multiset equivalence (${payload.validation.expected_rows} rows).`, 'ok')
+          appendLog(
+            'PROOF',
+            `Passed attempt ${attN}: ${validation.actual_rows}/${validation.expected_rows} rows match`,
+            'ok',
+          )
+        } else if (validation.proof_gap) {
+          setCurrentStep('escalated')
+          appendLog('PROOF', 'Proof gap: need reference SQL or proof rules on Contracts.', 'bad')
         } else {
           setCurrentStep('heal')
-          appendLog('MEASURE', `Drift detected on Attempt ${payload.attempt}: -${payload.total_missing} missing, +${payload.total_extra} extra`, 'bad')
+          appendLog(
+            'PROOF',
+            `Drift attempt ${attN}: -${validation.total_missing ?? payload.total_missing} missing, +${validation.total_extra ?? payload.total_extra} extra`,
+            'bad',
+          )
         }
         break
+      }
 
+      case 'diagnose_healing':
       case 'diagnose':
-        if (payload.error) {
-          appendLog('DIAGNOSE', `Root diagnostic: ${payload.error}`, 'warn')
-          appendLog('HEAL', `LangGraph conditional edge triggered: healing loop for Attempt ${attemptCount + 1}...`, 'info')
-        }
+        appendLog('DIAGNOSE', payload.message || 'Recording execution failure for retry (rules, not a second planner model)...', 'warn')
+        appendLog('HEAL', `Retry → LLM translate (attempt ${payload.next_attempt || attemptCount + 1})`, 'info')
         break
 
+      case 'escalate_human_review':
       case 'escalate':
         setCurrentStep('escalated')
-        setDecision({ passed: false, attempts: payload.total_attempts })
+        setDecision({ passed: false, attempts: payload.total_attempts, outcome: 'HUMAN_REVIEW' })
         setDossier(payload.dossier)
-        appendLog('ESCALATE', `Automated cap reached (${payload.total_attempts} attempts). Dossier ready for human guidance.`, 'bad')
+        if (payload.dossier?.proof_gap || payload.dossier?.classification === 'PROOF_GAP') {
+          appendLog('ESCALATE', 'Proof gap — add reference SQL or proof rules on Contracts (see Human Review).', 'bad')
+        } else if (payload.dossier?.classification === 'MULTI_CANDIDATE_SELECTION') {
+          appendLog('ESCALATE', 'Multi-candidate proof failed — select a candidate or add human guidance.', 'bad')
+        } else {
+          appendLog(
+            'ESCALATE',
+            `Verification failed (${payload.total_attempts || attemptCount} attempt(s)). Human review summary ready.`,
+            'bad',
+          )
+        }
         setActiveEvidenceTab('dossier')
         break
 
+      case 'passed':
+        if (payload.outcome === 'PASS_STEWARD_ASSISTED') {
+          appendLog('DONE', 'Proof passed with human-assisted translation.', 'ok')
+        }
+        break
+
       case 'finished':
+        if (payload.outcome === 'AWAITING_STEWARD_APPROVAL') break
+        if (payload.run_id) setRunId(payload.run_id)
         setCurrentStep(payload.passed ? 'done' : 'escalated')
-        setDecision({ passed: payload.passed, attempts: payload.attempts })
+        setDecision({
+          passed: payload.passed,
+          attempts: payload.attempts,
+          outcome: payload.outcome,
+        })
+        if (payload.summary) setValidationSummary(payload.summary)
+        if (payload.outcome === 'PREFLIGHT_REQUIRED') {
+          setPreflightOpen(true)
+        }
         if (payload.target_sql) {
           setCandidateSql(payload.target_sql)
+          setEditedCandidateSql(payload.target_sql)
         }
         if (payload.dossier) {
           setDossier(payload.dossier)
+          if (!payload.passed) setActiveEvidenceTab('dossier')
         }
-        appendLog('DONE', payload.passed ? 'Execution closed with deterministic parity.' : 'Awaiting human review guidance.', payload.passed ? 'ok' : 'warn')
+        if (payload.passed) {
+          const label = payload.outcome === 'PASS_STEWARD_ASSISTED'
+            ? 'Deterministic proof passed (human-assisted).'
+            : 'Deterministic proof passed.'
+          appendLog('DONE', label, 'ok')
+        } else if (payload.outcome === 'PREFLIGHT_REQUIRED') {
+          appendLog('DONE', 'Pre-flight required — confirm business intent before translation.', 'warn')
+        } else {
+          appendLog('DONE', 'Human review outcome — see Human Review tab.', 'warn')
+        }
         break
 
       default:
@@ -420,7 +759,7 @@ export default function Workbench() {
   }
 
   return (
-    <div style={{ minHeight: 'calc(100vh - 56px)', padding: '16px 24px 32px 24px', background: 'var(--bg)', boxSizing: 'border-box' }}>
+    <div className="workbench-page" style={{ minHeight: 'calc(100vh - 56px)', padding: '16px 24px 32px 24px', background: 'var(--bg)', boxSizing: 'border-box' }}>
       
       {/* ── TOP COMMAND BAR ─────────────────────────────────────────── */}
       <div style={{ 
@@ -437,15 +776,9 @@ export default function Workbench() {
       }}>
         {/* Left: Case Selector & Dialect */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span className="brand-mark" style={{ width: '16px', height: '16px' }}>
-              <span className="sq1" style={{ width: '10px', height: '10px' }}></span>
-              <span className="sq2" style={{ width: '10px', height: '10px' }}></span>
-            </span>
-            <span className="mono-label" style={{ color: 'var(--fg)', fontSize: '12px', letterSpacing: '0.08em' }}>
-              WORKBENCH
-            </span>
-          </div>
+          <span className="mono-label" style={{ color: 'var(--fg)', fontSize: '12px', letterSpacing: '0.08em' }}>
+            WORKBENCH
+          </span>
 
           <div style={{ width: '1px', height: '20px', background: 'var(--hairline-2)' }}></div>
 
@@ -471,26 +804,18 @@ export default function Workbench() {
             ))}
           </select>
 
-          <span className="chip chip-info" style={{ fontSize: '11px' }}>
-            Oracle 19c ➔ PostgreSQL 16
+          <span className="chip wb-dialect-oracle" style={{ fontSize: '11px' }}>
+            Oracle 19c
+          </span>
+          <span className="wb-dialect-arrow" aria-hidden="true">
+            →
+          </span>
+          <span className="chip wb-dialect-postgres" style={{ fontSize: '11px' }}>
+            PostgreSQL 16
           </span>
 
-          <Link 
-            to="/contracts" 
-            style={{ 
-              fontSize: '11px', 
-              color: 'var(--accent)', 
-              background: 'var(--surface-2)', 
-              border: '1px solid var(--hairline)', 
-              borderRadius: '4px', 
-              padding: '4px 8px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px'
-            }}
-          >
-            <span>📜 Contract: 5 Invariants Active</span>
-            <span style={{ fontSize: '10px' }}>↗</span>
+          <Link to="/contracts" className="wb-contract-link">
+            Contracts: {invariantCount} proof rule{invariantCount === 1 ? '' : 's'} ↗
           </Link>
         </div>
 
@@ -500,12 +825,17 @@ export default function Workbench() {
             decision.passed ? (
               <span className="chip chip-ok" style={{ fontSize: '11px', padding: '4px 10px' }}>
                 <span className="chip-pip"></span>
-                VERIFIED (ATTEMPT {decision.attempts})
+                {decision.outcome === 'PASS_STEWARD_ASSISTED' ? 'VERIFIED (ASSISTED)' : `VERIFIED (ATTEMPT ${decision.attempts})`}
+              </span>
+            ) : decision.outcome === 'PREFLIGHT_REQUIRED' ? (
+              <span className="chip chip-warn" style={{ fontSize: '11px', padding: '4px 10px' }}>
+                <span className="chip-pip"></span>
+                PRE-FLIGHT REQUIRED
               </span>
             ) : (
               <span className="chip chip-warn" style={{ fontSize: '11px', padding: '4px 10px' }}>
                 <span className="chip-pip"></span>
-                HUMAN REVIEW REQUIRED
+                {validationResult?.proof_gap || dossier?.proof_gap ? 'PROOF GAP' : 'ESCALATION / REVIEW'}
               </span>
             )
           ) : isRunning ? (
@@ -518,6 +848,31 @@ export default function Workbench() {
               STANDBY
             </span>
           )}
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10.5px', color: 'var(--fg-muted)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={multiCandidateMode}
+              onChange={(e) => setMultiCandidateMode(e.target.checked)}
+              disabled={isRunning}
+            />
+            3 candidates (attempt 1)
+          </label>
+
+          <button
+            type="button"
+            onClick={downloadParityReport}
+            disabled={isRunning || !oracleSql.trim() || (!decision && !validationResult)}
+            className="btn-ghost"
+            style={{
+              padding: '7px 14px',
+              fontSize: '12px',
+              opacity: isRunning || !oracleSql.trim() || (!decision && !validationResult) ? 0.5 : 1,
+            }}
+            title="Download Markdown parity report (proof, risks, SQL, HITL)"
+          >
+            ↓ Parity report
+          </button>
 
           <button 
             onClick={runModernization} 
@@ -544,10 +899,10 @@ export default function Workbench() {
       }}>
         
         {/* LEFT: SOURCE SQL (ORACLE) */}
-        <div className="card" style={{ padding: '14px', background: 'var(--surface)', display: 'flex', flexDirection: 'column' }}>
+        <div className="card wb-sql-panel wb-sql-panel--oracle" style={{ padding: '14px', background: 'var(--surface)', display: 'flex', flexDirection: 'column' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span className="mono-label" style={{ color: 'var(--fg)' }}>// 1. SOURCE (ORACLE SQL)</span>
+              <span className="mono-label wb-panel-label" style={{ color: 'var(--fg)' }}>// 1. SOURCE (ORACLE SQL)</span>
               <span className="mono" style={{ fontSize: '10.5px', color: 'var(--fg-muted)' }}>[Read-Only Ground]</span>
             </div>
             {riskHint && (
@@ -557,11 +912,12 @@ export default function Workbench() {
             )}
           </div>
 
-          <SqlEditor 
-            value={oracleSql} 
-            onChange={handleOracleSqlChange} 
-            readOnly={isRunning} 
-            height="270px" 
+          <SqlEditor
+            value={oracleSql}
+            onChange={handleOracleSqlChange}
+            readOnly={isRunning}
+            height="270px"
+            panel="oracle"
           />
 
           {/* Business Intent Description */}
@@ -571,10 +927,10 @@ export default function Workbench() {
         </div>
 
         {/* RIGHT: TARGET SQL (POSTGRESQL SYNTHESIZED / REFERENCE) */}
-        <div className="card" style={{ padding: '14px', background: 'var(--surface)', display: 'flex', flexDirection: 'column' }}>
+        <div className="card wb-sql-panel wb-sql-panel--postgres" style={{ padding: '14px', background: 'var(--surface)', display: 'flex', flexDirection: 'column' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span className="mono-label" style={{ color: 'var(--fg)' }}>// 2. TARGET (POSTGRESQL 16)</span>
+              <span className="mono-label wb-panel-label" style={{ color: 'var(--fg)' }}>// 2. TARGET (POSTGRESQL 16)</span>
               <span className="mono" style={{ fontSize: '10.5px', color: decision?.passed ? 'var(--ok)' : 'var(--accent-2)' }}>
                 [{decision?.passed ? 'Deterministic Parity Proven' : 'Sandbox Candidate'}]
               </span>
@@ -612,58 +968,53 @@ export default function Workbench() {
             </div>
           </div>
 
-          <SqlEditor 
-            value={targetViewMode === 'candidate' ? (candidateSql || '-- Target PostgreSQL query will synthesize here...') : referenceSql} 
-            readOnly={true} 
-            height="270px" 
+          <SqlEditor
+            value={targetViewMode === 'candidate' ? (candidateSql || '-- Target PostgreSQL query will synthesize here...') : referenceSql}
+            readOnly={true}
+            height="270px"
+            panel="postgres"
           />
 
-          {/* Explanation bar */}
-          <div style={{ marginTop: '8px', fontSize: '11.5px', color: 'var(--fg-soft)', background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', padding: '6px 10px', lineHeight: 1.4 }}>
-            <strong>Dialect Transform:</strong> {candidateExplanation || 'Autonomous translation engine with AST risk awareness and DuckDB sandboxed verification.'}
-          </div>
+          <TranslationNotes
+            explanation={candidateExplanation}
+            validationResult={validationResult}
+            decision={decision}
+          />
         </div>
 
       </div>
 
       {/* ── VISUAL AGENT PIPELINE STEPPER ─────────────────────────────── */}
-      <div className="card" style={{ 
-        background: 'var(--surface)', 
-        border: '1px solid var(--hairline)', 
-        borderRadius: '8px', 
-        padding: '8px 16px',
-        marginBottom: '14px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '12px',
-        flexWrap: 'wrap'
-      }}>
+      <div className="card wb-pipeline-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <span className="mono-label" style={{ fontSize: '11px', color: 'var(--fg)' }}>
             LANGGRAPH AGENT EXECUTION PIPELINE:
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <span className={`chip ${currentStep === 'plan' ? 'chip-info' : 'chip'}`} style={{ fontSize: '10.5px' }}>
-            1. AST Plan
+        <div className="wb-pipeline-steps">
+          <span className={pipelineStepClass('plan', currentStep)} title="SQLGlot + dialect rules (no LLM)">
+            1. Scan risks
           </span>
-          <span style={{ color: 'var(--hairline-2)' }}>➔</span>
-          <span className={`chip ${currentStep === 'act' ? 'chip-info' : 'chip'}`} style={{ fontSize: '10.5px' }}>
-            2. Synthesis {attemptCount > 1 ? `(#${attemptCount})` : ''}
+          <span className="wb-pipeline-arrow" aria-hidden="true">→</span>
+          <span className={pipelineStepClass('act', currentStep)} title="OpenAI translate">
+            2. Translate (LLM) {attemptCount > 1 ? `#${attemptCount}` : ''}
           </span>
-          <span style={{ color: 'var(--hairline-2)' }}>➔</span>
-          <span className={`chip ${currentStep === 'measure' ? 'chip-info' : 'chip'}`} style={{ fontSize: '10.5px' }}>
-            3. DuckDB Sandbox Exec
+          <span className="wb-pipeline-arrow" aria-hidden="true">→</span>
+          <span className={pipelineStepClass('review', currentStep)} title="Approve before proof">
+            3. Approve
           </span>
-          <span style={{ color: 'var(--hairline-2)' }}>➔</span>
-          <span className={`chip ${currentStep === 'heal' ? 'chip-warn' : 'chip'}`} style={{ fontSize: '10.5px' }}>
-            4. Deterministic Multiset Diff
+          <span className="wb-pipeline-arrow" aria-hidden="true">→</span>
+          <span className={pipelineStepClass('measure', currentStep)} title="Local DuckDB">
+            4. Run in test DB
           </span>
-          <span style={{ color: 'var(--hairline-2)' }}>➔</span>
-          <span className={`chip ${currentStep === 'done' ? 'chip-ok' : currentStep === 'escalated' ? 'chip-bad' : 'chip'}`} style={{ fontSize: '10.5px' }}>
-            5. {currentStep === 'done' ? '✓ Parity Verified' : currentStep === 'escalated' ? 'Escalated' : 'Verify & Close'}
+          <span className="wb-pipeline-arrow" aria-hidden="true">→</span>
+          <span className={pipelineStepClass('heal', currentStep)}>
+            5. Compare results
+          </span>
+          <span className="wb-pipeline-arrow" aria-hidden="true">→</span>
+          <span className={pipelineStepClass('finish', currentStep)}>
+            6. {currentStep === 'done' ? '✓ Results match' : currentStep === 'escalated' ? 'Needs review' : 'Finish'}
           </span>
         </div>
       </div>
@@ -676,75 +1027,40 @@ export default function Workbench() {
       }}>
         
         {/* LEFT DOCK: LIVE STREAMING LANGGRAPH TERMINAL */}
-        <div className="card" style={{ 
-          background: '#040507', 
-          border: '1px solid var(--hairline)', 
-          borderRadius: '8px', 
-          overflow: 'hidden', 
-          display: 'flex', 
-          flexDirection: 'column',
-          height: '310px'
-        }}>
+        <div className="card wb-log-panel">
           {/* Terminal Title Bar */}
-          <div style={{ 
-            background: 'var(--surface-2)', 
-            borderBottom: '1px solid var(--hairline)', 
-            padding: '7px 12px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center'
-          }}>
+          <div className="wb-log-panel-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: isRunning ? 'var(--ok)' : 'var(--fg-muted)', display: 'inline-block' }}></span>
+              <span className={`wb-status-dot ${isRunning ? 'is-live' : ''}`} aria-hidden="true" />
               <span className="mono-label" style={{ fontSize: '11px', color: 'var(--fg)' }}>
                 LANGGRAPH STREAMING LOGS
               </span>
             </div>
-            
+
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <span className="mono" style={{ fontSize: '10.5px', color: 'var(--fg-muted)' }}>
                 Attempts: {attemptCount} / 3
               </span>
-              <span className="mono" style={{ fontSize: '10.5px', color: 'var(--accent-2)' }}>
+              <span className={`mono wb-stream-state ${isRunning ? 'is-live' : ''}`}>
                 {isRunning ? 'STREAMING' : 'IDLE'}
               </span>
             </div>
           </div>
 
           {/* Terminal Body */}
-          <div 
-            ref={logContainerRef}
-            style={{ 
-              flex: 1, 
-              padding: '10px 14px', 
-              overflowY: 'auto', 
-              fontFamily: 'var(--font-mono)', 
-              fontSize: '11.5px', 
-              lineHeight: 1.55,
-              color: 'var(--fg-soft)'
-            }}
-          >
+          <div ref={logContainerRef} className="wb-log-body">
             {logs.length === 0 ? (
-              <div style={{ color: 'var(--fg-muted)', paddingTop: '60px', textAlign: 'center', fontSize: '11.5px' }}>
-                Ready to execute. Click [▶ Run Modernization] to observe LangGraph node transitions.
+              <div className="wb-log-empty">
+                Ready to execute. Click Run Modernization to observe LangGraph node transitions.
               </div>
             ) : (
-              logs.map((log, idx) => {
-                let tagColor = 'var(--fg-muted)'
-                if (log.type === 'ok') tagColor = 'var(--ok)'
-                if (log.type === 'warn') tagColor = 'var(--warn)'
-                if (log.type === 'bad') tagColor = 'var(--bad)'
-
-                return (
-                  <div key={idx} style={{ marginBottom: '4px', wordBreak: 'break-word' }}>
-                    <span style={{ color: 'var(--fg-muted)', marginRight: '6px' }}>[{log.time}]</span>
-                    <span style={{ color: tagColor, fontWeight: 600, marginRight: '6px' }}>[{log.tag}]</span>
-                    <span style={{ color: log.type === 'bad' ? 'var(--bad)' : log.type === 'ok' ? 'var(--fg)' : 'var(--fg-soft)' }}>
-                      {log.message}
-                    </span>
-                  </div>
-                )
-              })
+              logs.map((log, idx) => (
+                <div key={idx} className="wb-log-line">
+                  <span className="wb-log-time">[{log.time}]</span>
+                  <span className={logTagClassName(log.tag)}>[{log.tag}]</span>
+                  <span className={`wb-log-msg wb-log-msg--${log.type || 'info'}`}>{log.message}</span>
+                </div>
+              ))
             )}
           </div>
 
@@ -789,21 +1105,22 @@ export default function Workbench() {
                 onClick={() => setActiveEvidenceTab('proof')}
                 style={{ height: '24px', padding: '0 10px', fontSize: '11px' }}
               >
-                Multiset Proof &amp; Diff
+                Result comparison
               </button>
               <button 
                 className={`seg ${activeEvidenceTab === 'risks' ? 'on' : ''}`}
                 onClick={() => setActiveEvidenceTab('risks')}
                 style={{ height: '24px', padding: '0 10px', fontSize: '11px' }}
+                title="SQLGlot + dialect rules from Plan; may include candidate lint after Measure"
               >
-                AST Hazards ({riskFlags.length})
+                Migration risks ({riskFlags.length})
               </button>
               <button 
                 className={`seg ${activeEvidenceTab === 'dossier' ? 'on' : ''}`}
                 onClick={() => setActiveEvidenceTab('dossier')}
                 style={{ height: '24px', padding: '0 10px', fontSize: '11px' }}
               >
-                Human Review &amp; Retry
+                Human Review
               </button>
             </div>
 
@@ -854,11 +1171,26 @@ export default function Workbench() {
                       }}>
                         <div style={{ color: 'var(--ok)', fontSize: '16px' }}>✓</div>
                         <div style={{ fontSize: '12px', color: 'var(--fg)' }}>
-                          <strong>{validationResult.is_custom ? 'Sandbox Execution Verified:' : 'Contract Satisfied:'}</strong> {validationResult.message || `All ${validationResult.expected_rows} rows match reference baseline with zero semantic drift.`}
+                          <strong>{validationResult.proof_gap ? 'Proof required:' : validationResult.invariants_only ? 'Proof rules passed:' : 'Reference parity passed:'}</strong> {validationResult.message || `All ${validationResult.expected_rows} rows match reference baseline with zero semantic drift.`}
                         </div>
                       </div>
                     ) : (
                       <div>
+                        {validationResult.proof_gap && (
+                          <div style={{ background: 'rgba(255, 193, 7, 0.08)', border: '1px solid rgba(255, 193, 7, 0.3)', borderRadius: '4px', padding: '8px 10px', marginBottom: '8px', fontSize: '11.5px' }}>
+                            Add reference SQL in the target panel or define proof rules on Contracts to certify results.
+                          </div>
+                        )}
+                        {validationResult.invariant_results?.length > 0 && (
+                          <div style={{ marginBottom: '8px' }}>
+                            <div className="mono-label" style={{ fontSize: '9.5px', marginBottom: '4px' }}>PROOF RULE CHECKS</div>
+                            {validationResult.invariant_results.map((inv, idx) => (
+                              <div key={idx} className="mono" style={{ fontSize: '10.5px', color: inv.passed ? 'var(--ok)' : 'var(--bad)' }}>
+                                {inv.passed ? '✓' : '✗'} {inv.title}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {validationResult.missing_rows_sample?.length > 0 && (
                           <div style={{ marginBottom: '6px' }}>
                             <div className="mono" style={{ fontSize: '10.5px', color: 'var(--bad)', marginBottom: '3px' }}>
@@ -887,19 +1219,24 @@ export default function Workbench() {
               <div>
                 {riskFlags.length === 0 ? (
                   <div style={{ textAlign: 'center', color: 'var(--fg-muted)', fontSize: '11.5px', paddingTop: '40px' }}>
-                    Click [▶ Run Modernization] to run the static AST hazard analyzer.
+                    Run modernization to scan Oracle SQL (SQLGlot + dialect rules, no LLM).
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                     {riskFlags.map((flag, idx) => (
                       <div key={idx} style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', padding: '8px 10px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', gap: '8px', flexWrap: 'wrap' }}>
                           <span className="mono" style={{ fontWeight: 600, fontSize: '11.5px', color: 'var(--fg)' }}>
                             {flag.title}
                           </span>
-                          <span className={`chip chip-${flag.severity === 'CRITICAL' ? 'bad' : flag.severity === 'HIGH' ? 'warn' : 'info'}`} style={{ fontSize: '9.5px' }}>
-                            {flag.severity}
-                          </span>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                            <span className="chip chip-info" style={{ fontSize: '9px' }}>
+                              {String(flag.source || 'legacy').toLowerCase() === 'sqlglot' ? 'SQLGlot' : 'Dialect rule'}
+                            </span>
+                            <span className={`chip chip-${flag.severity === 'CRITICAL' ? 'bad' : flag.severity === 'HIGH' ? 'warn' : 'info'}`} style={{ fontSize: '9.5px' }}>
+                              {flag.severity}
+                            </span>
+                          </div>
                         </div>
                         <p style={{ fontSize: '11px', color: 'var(--fg-soft)', marginBottom: '4px', lineHeight: 1.4 }}>
                           {flag.description}
@@ -919,7 +1256,44 @@ export default function Workbench() {
             {/* TAB 3: HUMAN REVIEW & GUIDED RETRY */}
             {activeEvidenceTab === 'dossier' && (
               <div>
-                {dossier ? (
+                {candidateMeasurements.length > 0 && (
+                  <div style={{ marginBottom: '12px' }}>
+                    <div className="mono-label" style={{ fontSize: '9.5px', marginBottom: '6px', color: 'var(--accent-2)' }}>
+                      MULTI-CANDIDATE PROOF COMPARISON (SELECT TO RE-MEASURE):
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {candidateMeasurements.map((c) => (
+                        <div key={c.index} style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', padding: '8px 10px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                            <span className="mono" style={{ fontSize: '11px', fontWeight: 600 }}>{c.label || `Candidate ${c.index + 1}`}</span>
+                            <span className="mono" style={{ fontSize: '10px', color: c.validation_passed ? 'var(--ok)' : 'var(--bad)' }}>
+                              {c.actual_rows}/{c.expected_rows} rows {c.validation_passed ? 'PASS' : `(-${c.total_missing}/+${c.total_extra})`}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            disabled={isRunning || !runId}
+                            onClick={() => selectCandidate(c.index)}
+                            style={{ fontSize: '10.5px', padding: '4px 10px' }}
+                          >
+                            Select &amp; re-test
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {decision?.outcome === 'PREFLIGHT_REQUIRED' && !dossier ? (
+                  <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '6px', padding: '12px 14px' }}>
+                    <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--warn)', marginBottom: '6px' }}>
+                      PRE-FLIGHT (NOT ROW DRIFT)
+                    </div>
+                    <p style={{ fontSize: '12px', color: 'var(--fg)', lineHeight: 1.45, margin: 0 }}>
+                      Pipeline paused before translation. Confirm join semantics, date boundaries, and NULL/empty-string rules in the pre-flight dialog, then re-run.
+                    </p>
+                  </div>
+                ) : dossier ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     
                     {/* Header with Classification badge & Drift count */}
@@ -929,20 +1303,28 @@ export default function Workbench() {
                           {dossier.classification || 'SEMANTIC_DISCREPANCY'}
                         </span>
                         <span className="mono" style={{ fontSize: '11px', color: 'var(--fg-muted)' }}>
-                          Attempt {dossier.attempt_count || attemptCount} of 3
+                          Attempt {dossier.attempt_count || dossier.total_attempts || attemptCount} of 3
                         </span>
                       </div>
-                      {(dossier.total_missing !== undefined || dossier.total_extra !== undefined) && (
+                      {!dossier.proof_gap && dossier.classification !== 'PROOF_GAP' &&
+                        (dossier.total_missing !== undefined || dossier.total_extra !== undefined) &&
+                        ((dossier.total_missing || 0) > 0 || (dossier.total_extra || 0) > 0) && (
                         <span className="mono" style={{ fontSize: '10.5px', color: 'var(--warn)' }}>
                           Drift: {dossier.total_missing || 0} missing / {dossier.total_extra || 0} extra rows
                         </span>
                       )}
                     </div>
 
+                    {dossier.summary && (
+                      <div style={{ fontSize: '12px', color: 'var(--fg)', lineHeight: 1.45, padding: '8px 10px', background: 'var(--bg-2)', borderRadius: '6px', border: '1px solid var(--hairline)' }}>
+                        {dossier.summary}
+                      </div>
+                    )}
+
                     {/* Diagnosis & Hypothesis Card */}
                     <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '6px', padding: '10px 12px' }}>
                       <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--warn)', marginBottom: '4px' }}>
-                        FORENSIC ROOT CAUSE ANALYSIS
+                        REVIEW SUMMARY (RULE-BASED, NOT LLM CONFIDENCE)
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--fg)', lineHeight: 1.45, fontWeight: 500, marginBottom: '6px' }}>
                         {dossier.agent_best_guess || dossier.last_error}
@@ -1056,19 +1438,53 @@ export default function Workbench() {
                           className="btn-primary"
                           style={{ padding: '8px 14px', fontSize: '11.5px', whiteSpace: 'nowrap' }}
                         >
-                          {isRunning ? 'Retrying...' : 'Submit Guidance →'}
+                          {isRunning ? 'Applying...' : 'Apply Guidance →'}
                         </button>
                       </div>
+                    </div>
+
+                    {/* Edit SQL → validate only (no LLM) */}
+                    <div style={{ marginTop: '12px', borderTop: '1px solid var(--hairline)', paddingTop: '10px' }}>
+                      <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--fg-muted)', marginBottom: '4px' }}>
+                        OR EDIT TARGET SQL AND RE-TEST (NO LLM):
+                      </div>
+                      <textarea
+                        value={editedCandidateSql || candidateSql}
+                        onChange={(e) => setEditedCandidateSql(e.target.value)}
+                        rows={4}
+                        disabled={isRunning}
+                        style={{
+                          width: '100%',
+                          boxSizing: 'border-box',
+                          background: 'var(--bg-2)',
+                          color: 'var(--fg)',
+                          border: '1px solid var(--hairline-2)',
+                          borderRadius: '4px',
+                          padding: '8px 10px',
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '11px',
+                          marginBottom: '8px',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={runValidateOnly}
+                        disabled={isRunning || !(editedCandidateSql || candidateSql).trim()}
+                        className="btn-ghost"
+                        style={{ padding: '7px 14px', fontSize: '11.5px' }}
+                      >
+                        Re-test edited SQL
+                      </button>
                     </div>
 
                   </div>
                 ) : decision?.passed ? (
                   <div style={{ textAlign: 'center', color: 'var(--ok)', fontSize: '12px', paddingTop: '35px' }}>
-                    ✓ No human review needed. Query verified with 100% deterministic accuracy.
+                    ✓ Proof passed — query verified in the sandbox. No human review needed for this run.
                   </div>
                 ) : (
                   <div style={{ textAlign: 'center', color: 'var(--fg-muted)', fontSize: '11.5px', paddingTop: '40px' }}>
-                    If automated loop encounters ambiguity or exhausts attempts, the forensic dossier and hint retry box will appear here.
+                    If automated retries can&apos;t pass, a human review summary and hint box will appear here.
                   </div>
                 )}
               </div>
@@ -1078,6 +1494,201 @@ export default function Workbench() {
         </div>
 
       </div>
+
+      {approvalOpen && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', display: 'flex',
+          alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '24px',
+        }}>
+          <div style={{
+            background: 'var(--surface)', border: '1px solid var(--hairline-2)', borderRadius: '10px',
+            maxWidth: '640px', width: '100%', padding: '22px 24px', maxHeight: '90vh', overflowY: 'auto',
+            boxShadow: '0 16px 48px rgba(0,0,0,0.2)',
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginBottom: '16px' }}>
+              <div>
+                <h3 style={{ fontSize: '18px', margin: 0, color: 'var(--fg)', fontWeight: 600, letterSpacing: '-0.02em' }}>
+                  Approve translation
+                </h3>
+                <p style={{ fontSize: '12.5px', color: 'var(--fg-soft)', marginTop: '6px', lineHeight: 1.45 }}>
+                  Not executed yet — edit SQL if needed, then run read-only proof in DuckDB.
+                </p>
+              </div>
+              <span className="chip chip-warn" style={{ fontSize: '11px', flexShrink: 0 }}>
+                Attempt {approvalAttempt}
+              </span>
+            </div>
+
+            {approvalOptions.length > 1 && (
+              <div style={{ marginBottom: '12px' }}>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, color: 'var(--fg)', marginBottom: '6px' }}>
+                  LLM variant
+                </label>
+                <select
+                  value={Math.max(0, approvalOptions.findIndex((o) => o.sql === approvalDraftSql))}
+                  onChange={(e) => {
+                    const opt = approvalOptions[Number(e.target.value)]
+                    if (opt?.sql) {
+                      setApprovalDraftSql(opt.sql)
+                      if (opt.explanation) setApprovalExplanation(opt.explanation)
+                    }
+                  }}
+                  style={{ width: '100%', padding: '9px 11px', fontSize: '12.5px', background: 'var(--bg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', color: 'var(--fg)' }}
+                >
+                  {approvalOptions.map((o, i) => (
+                    <option key={o.index ?? i} value={i}>{o.label || `Candidate ${i + 1}`}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div style={{ marginBottom: '16px' }}>
+              <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--fg)', margin: '0 0 8px 0' }}>
+                Generated SQL
+                <span style={{ fontWeight: 500, color: 'var(--fg-muted)', fontSize: '12px', marginLeft: '6px' }}>(editable)</span>
+              </h4>
+              <textarea
+                value={approvalDraftSql}
+                onChange={(e) => setApprovalDraftSql(e.target.value)}
+                spellCheck={false}
+                rows={11}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '12px',
+                  lineHeight: 1.5,
+                  padding: '12px 14px',
+                  background: 'var(--bg)',
+                  color: 'var(--fg)',
+                  border: '1px solid var(--hairline-2)',
+                  borderRadius: '8px',
+                  resize: 'vertical',
+                }}
+              />
+            </div>
+
+            {(approvalNotesParsed.sections.length > 0 || approvalNotesFormatted) ? (
+              <div style={{ marginBottom: '16px' }}>
+                <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--fg)', margin: '0 0 8px 0' }}>
+                  Why this translation
+                  {approvalNotesParsed.strategyLabel ? (
+                    <span className="chip chip-info" style={{ marginLeft: '8px', fontSize: '10px', fontWeight: 500, verticalAlign: 'middle' }}>
+                      {approvalNotesParsed.strategyLabel}
+                    </span>
+                  ) : null}
+                </h4>
+                <div style={{
+                  fontSize: '13px',
+                  color: 'var(--fg)',
+                  lineHeight: 1.55,
+                  padding: '12px 14px',
+                  background: 'var(--bg-2)',
+                  borderRadius: '8px',
+                  border: '1px solid var(--hairline)',
+                }}
+                >
+                  {approvalNotesParsed.sections.length > 0 ? (
+                    <ul style={{ margin: 0, paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      {approvalNotesParsed.sections.map((s) => (
+                        <li key={s.label} style={{ paddingLeft: '2px' }}>
+                          <strong style={{ color: 'var(--fg)' }}>{s.label}:</strong>{' '}
+                          <span style={{ color: 'var(--fg-soft)' }}>{s.content}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p style={{ margin: 0 }}>{approvalNotesFormatted}</p>
+                  )}
+                </div>
+                <p style={{ fontSize: '11px', color: 'var(--fg-muted)', marginTop: '6px', lineHeight: 1.4 }}>
+                  Model rationale only — pass/fail comes from proof, not from this text.
+                </p>
+              </div>
+            ) : null}
+
+            {approvalRiskHighlights.length > 0 && (
+              <div style={{ marginBottom: '16px' }}>
+                <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--fg)', margin: '0 0 8px 0' }}>
+                  Scan risks to address
+                </h4>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                  {approvalRiskHighlights.slice(0, 3).map((flag, idx) => (
+                    <span
+                      key={idx}
+                      title={flag.description || ''}
+                      className="chip chip-warn"
+                      style={{ fontSize: '11px', maxWidth: '100%', whiteSpace: 'normal', textAlign: 'left', lineHeight: 1.35 }}
+                    >
+                      {flag.title}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button type="button" className="btn-ghost" onClick={cancelApproval} style={{ fontSize: '12px' }}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setCandidateSql(approvalDraftSql)
+                  setEditedCandidateSql(approvalDraftSql)
+                  setApprovalOpen(false)
+                  appendLog('APPROVE', 'SQL copied to workbench — use Re-test or Approve when ready.', 'info')
+                }}
+                style={{ fontSize: '12px' }}
+              >
+                Edit in workbench
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!approvalDraftSql.trim() || !runId}
+                onClick={approveAndRunProof}
+                style={{ fontSize: '12px', padding: '8px 18px' }}
+              >
+                Approve &amp; run proof
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {preflightOpen && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', display: 'flex',
+          alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '24px',
+        }}>
+          <div style={{
+            background: 'var(--surface)', border: '1px solid var(--hairline-2)', borderRadius: '8px',
+            maxWidth: '480px', width: '100%', padding: '20px 22px',
+          }}>
+            <h3 style={{ fontSize: '16px', marginBottom: '8px', color: 'var(--fg)' }}>Pre-flight confirmation</h3>
+            <p style={{ fontSize: '12px', color: 'var(--fg-soft)', marginBottom: '14px' }}>
+              High-risk SQL detected with thin business intent. Confirm these rules before translation.
+            </p>
+            {preflightQuestions.map((q) => (
+              <div key={q.id} style={{ marginBottom: '10px' }}>
+                <label className="mono-label" style={{ fontSize: '10px', display: 'block', marginBottom: '4px' }}>{q.prompt}</label>
+                <input
+                  type="text"
+                  value={preflightAnswers[q.id] || ''}
+                  onChange={(e) => setPreflightAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                  style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', fontSize: '12px', background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', color: 'var(--fg)' }}
+                />
+              </div>
+            ))}
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '16px' }}>
+              <button type="button" className="btn-ghost" onClick={() => setPreflightOpen(false)} style={{ fontSize: '12px' }}>Cancel</button>
+              <button type="button" className="btn-primary" onClick={confirmPreflightAndRun} style={{ fontSize: '12px' }}>Confirm &amp; run</button>
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   )

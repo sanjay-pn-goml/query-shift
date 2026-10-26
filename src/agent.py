@@ -11,6 +11,7 @@ The key principle from Slide 8:
 from __future__ import annotations
 
 import operator
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Callable, Optional, TypedDict
@@ -22,6 +23,16 @@ from langgraph.graph import END, START, StateGraph
 
 from src import llm_client, risk_analyzer
 from src.database import UnsafeQueryError, execute_candidate
+from src.diagnosis import diagnosis_from_state, retry_guidance_dict
+from src.invariants import (
+    evaluate_invariants,
+    format_invariants_for_prompt,
+    has_executable_proof,
+    load_rules,
+)
+from src.parity_report import build_dossier_summary
+from src.preflight import append_preflight_answers, assess_preflight
+from src import prompts
 from src.validator import ValidationReport, compare_results
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -43,6 +54,9 @@ class ModernizationRequest:
     business_intent: str = ""
     invariants:      list[str] = field(default_factory=list)
     reference_sql:   str = ""
+    preflight_acknowledged: bool = False
+    preflight_answers:     dict = field(default_factory=dict)
+    multi_candidate:       bool = True
 
 
 @dataclass
@@ -75,6 +89,8 @@ class ModernizationResult:
     actual_row_count:    int = 0
     dossier:             dict = field(default_factory=dict)
     human_assisted:      bool = False
+    outcome:             str = "HUMAN_REVIEW"
+    run_id:              str = ""
 
 
 # ── LangGraph State Schema ───────────────────────────────────────────────────
@@ -90,6 +106,10 @@ class ModernizationState(TypedDict, total=False):
     target_schema:       str
     schema_mapping:      str
     business_intent:     str
+    preflight_acknowledged: bool
+    preflight_answers:   dict
+    multi_candidate:     bool
+    run_id:              str
     
     # Static Planning
     risk_flags:          list[dict]
@@ -98,6 +118,11 @@ class ModernizationState(TypedDict, total=False):
     # Active Synthesis
     candidate_sql:       str
     explanation:         str
+    candidate_options:   list[dict]
+    candidate_measurements: list[dict]
+    awaiting_candidate_selection: bool
+    selected_candidate_index: Optional[int]
+    candidate_risk_flags: list[dict]
     
     # Execution & Diagnosis
     attempts:            int
@@ -111,6 +136,13 @@ class ModernizationState(TypedDict, total=False):
     missing_rows_sample: list
     extra_rows_sample:   list
     validation_report:   Optional[dict]
+    invariant_results:   list[dict]
+    proof_gap:           bool
+    structural_diff:     list[str]
+    transpile_preview:   str
+    retry_guidance:      Optional[dict]
+    preflight_required:  bool
+    preflight_questions: list[dict]
     
     # Attempt History accumulator
     attempt_history:     Annotated[list[dict], operator.add]
@@ -118,9 +150,11 @@ class ModernizationState(TypedDict, total=False):
     # Human-in-the-Loop & Decision
     human_hint:          Optional[str]
     human_assisted:      bool
+    awaiting_steward_approval: bool
     needs_human_review:  bool
     dossier:             Optional[dict]
     confidence:          float
+    outcome:             str
     last_event:          str
 
 
@@ -134,22 +168,21 @@ def _run_reference_query(reference_sql: str, oracle_conn: duckdb.DuckDBPyConnect
     return oracle_conn.execute(reference_sql).fetch_df()
 
 
-def _dict_flags_to_prompt_block(flags: list[dict]) -> str:
-    """Format risk flags dictionary list as a structured block for LLM prompts."""
-    if not flags:
-        return "No static risk flags detected."
-    lines = ["STATIC RISK ANALYSIS — review every item before generating SQL:\n"]
-    for i, f in enumerate(flags, 1):
-        lines.append(f"[{i}] [{f.get('severity', 'WARNING')}] {f.get('title', '')}  (category: {f.get('category', '')})")
-        lines.append(f"    Problem : {f.get('description', '')}")
-        if f.get("oracle_expr"):
-            lines.append(f"    Oracle  : {f.get('oracle_expr')}")
-        if f.get("pg_fix"):
-            lines.append(f"    PG fix  : {f.get('pg_fix')}")
-        if f.get("line_hint"):
-            lines.append(f"    Context : {f.get('line_hint')}")
-        lines.append("")
-    return "\n".join(lines)
+def _llm_context_from_state(state: ModernizationState) -> dict:
+    """Shared prompt inputs for act_node translate / translate_variants."""
+    oracle_sql = state.get("oracle_sql", "")
+    rules_doc = load_rules()
+    inv_block = format_invariants_for_prompt(oracle_sql, rules_doc)
+    ref = (state.get("reference_sql") or "").strip()
+    has_inv = bool(inv_block)
+    return {
+        "risk_flags": state.get("risk_flags", []),
+        "invariants_block": inv_block,
+        "proof_mode_line": prompts.proof_mode_line(ref, has_inv),
+        "transpile_preview": state.get("transpile_preview", "") or "",
+        "target_schema": state.get("target_schema", "") or "",
+        "retry_guidance": state.get("retry_guidance"),
+    }
 
 
 # ── LangGraph Node Functions ─────────────────────────────────────────────────
@@ -160,22 +193,19 @@ def plan_node(state: ModernizationState) -> dict:
     flags = risk_analyzer.analyze(oracle_sql)
     titles = [f.title for f in flags]
 
-    serialized_flags = [
-        {
-            "category": f.category.value if hasattr(f.category, "value") else str(f.category),
-            "title": f.title,
-            "severity": f.severity.value if hasattr(f.severity, "value") else str(f.severity),
-            "description": f.description,
-            "oracle_expr": f.oracle_expr,
-            "pg_fix": f.pg_fix,
-            "line_hint": f.line_hint,
-        }
-        for f in flags
-    ]
+    serialized_flags = risk_analyzer.flags_to_dicts(flags)
+
+    transpile_preview = ""
+    tp_sql, tp_err = risk_analyzer.transpile_baseline(oracle_sql)
+    if tp_sql:
+        transpile_preview = tp_sql.strip()
+    elif tp_err:
+        transpile_preview = ""
 
     return {
         "risk_flags": serialized_flags,
         "risk_titles": titles,
+        "transpile_preview": transpile_preview,
         "last_event": "plan_risks",
     }
 
@@ -184,13 +214,60 @@ def act_node(state: ModernizationState) -> dict:
     """ACT: Synthesize PostgreSQL query using LLM with AST constraints & failure feedback."""
     oracle_sql = state.get("oracle_sql", "")
     flags_list = state.get("risk_flags", [])
-    risk_block = _dict_flags_to_prompt_block(flags_list)
+    risk_block = risk_analyzer.flags_dicts_to_prompt_block(flags_list)
     attempts = state.get("attempts", 0) + 1
     temperature = 0.0 if attempts == 1 else 0.2
     history = state.get("attempt_history", [])
     human_hint = state.get("human_hint")
+    llm_ctx = _llm_context_from_state(state)
+    semantic_risk = risk_analyzer.risk_flags_warrant_multi_candidate(flags_list)
+    use_multi = (
+        state.get("multi_candidate", True)
+        and semantic_risk
+        and attempts == 1
+        and not human_hint
+        and state.get("selected_candidate_index") is None
+    )
 
     try:
+        if use_multi:
+            variants = llm_client.translate_variants(
+                oracle_sql=oracle_sql,
+                risk_flags_block=risk_block,
+                schema_context=state.get("source_schema", ""),
+                business_intent=state.get("business_intent", ""),
+                schema_mapping=state.get("schema_mapping", ""),
+                max_variants=3,
+                risk_flags=llm_ctx["risk_flags"],
+                target_schema=llm_ctx["target_schema"],
+                invariants_block=llm_ctx["invariants_block"],
+                proof_mode_line=llm_ctx["proof_mode_line"],
+                transpile_preview=llm_ctx["transpile_preview"],
+            )
+            labels = ["join_on_filters", "null_and_dates", "literal_mapping"]
+            options = []
+            for i, resp in enumerate(variants):
+                if not resp.candidate_sql:
+                    continue
+                options.append({
+                    "index": i,
+                    "label": labels[i] if i < len(labels) else f"variant_{i + 1}",
+                    "sql": resp.candidate_sql,
+                    "explanation": resp.explanation,
+                })
+            if not options:
+                raise RuntimeError("Multi-candidate translation returned no SQL.")
+            primary = options[0]
+            return {
+                "candidate_sql": primary["sql"],
+                "explanation": primary["explanation"],
+                "candidate_options": options,
+                "candidate_measurements": [],
+                "awaiting_candidate_selection": False,
+                "attempts": attempts,
+                "last_event": "act_start",
+            }
+
         resp = llm_client.translate(
             oracle_sql=oracle_sql,
             risk_flags_block=risk_block,
@@ -200,10 +277,17 @@ def act_node(state: ModernizationState) -> dict:
             previous_attempts=history if history else None,
             human_hint=human_hint,
             temperature=temperature,
+            risk_flags=llm_ctx["risk_flags"],
+            target_schema=llm_ctx["target_schema"],
+            invariants_block=llm_ctx["invariants_block"],
+            proof_mode_line=llm_ctx["proof_mode_line"],
+            transpile_preview=llm_ctx["transpile_preview"],
+            retry_guidance=llm_ctx["retry_guidance"] if attempts > 1 else None,
         )
         return {
             "candidate_sql": resp.candidate_sql,
             "explanation": resp.explanation,
+            "candidate_options": [],
             "attempts": attempts,
             "last_event": "act_start",
         }
@@ -215,6 +299,42 @@ def act_node(state: ModernizationState) -> dict:
             "attempts": attempts,
             "last_event": "act_start",
         }
+
+
+def preflight_node(state: ModernizationState) -> dict:
+    """PRE-FLIGHT: Require steward intent when static risks are high and intent is thin."""
+    flags = state.get("risk_flags", [])
+    need, questions = assess_preflight(flags, state.get("business_intent", ""))
+    ack = state.get("preflight_acknowledged", False)
+    if need and not ack:
+        return {
+            "preflight_required": True,
+            "preflight_questions": questions,
+            "last_event": "preflight_required",
+        }
+    return {
+        "preflight_required": False,
+        "preflight_questions": [],
+        "last_event": "preflight_ok",
+    }
+
+
+def steward_approval_node(state: ModernizationState) -> dict:
+    """Pause before MEASURE: generated SQL is untrusted until steward approves execution."""
+    return {
+        "awaiting_steward_approval": True,
+        "last_event": "awaiting_steward_approval",
+    }
+
+
+def preflight_halt_node(state: ModernizationState) -> dict:
+    """Stop before ACT when steward must confirm business intent."""
+    return {
+        "needs_human_review": True,
+        "outcome": "PREFLIGHT_REQUIRED",
+        "confidence": 0.0,
+        "last_event": "preflight_halt",
+    }
 
 
 KNOWN_CASES = [
@@ -251,24 +371,15 @@ KNOWN_CASES = [
 ]
 
 
-def measure_node(state: ModernizationState) -> dict:
-    """MEASURE: Sandboxed DuckDB execution and deterministic multiset comparison."""
-    candidate_sql = state.get("candidate_sql", "")
-    oracle_sql = state.get("oracle_sql", "")
-    reference_sql = (state.get("reference_sql") or "").strip()
+def _measure_candidate(
+    candidate_sql: str,
+    oracle_sql: str,
+    reference_sql: str,
+) -> dict:
+    """Execute candidate SQL and run multiset + invariant proof."""
+    rules_doc = load_rules()
+    reference_sql = (reference_sql or "").strip()
 
-    if not candidate_sql:
-        return {
-            "validation_passed": False,
-            "error": state.get("error") or "Candidate SQL is empty.",
-            "expected_rows": 0,
-            "actual_rows": 0,
-            "total_missing": 0,
-            "total_extra": 0,
-            "last_event": "measure_completed",
-        }
-
-    # Auto-detect if oracle_sql matches a known demo case when reference_sql is omitted
     if not reference_sql:
         clean_oracle = oracle_sql.lower()
         for kc in KNOWN_CASES:
@@ -284,88 +395,88 @@ def measure_node(state: ModernizationState) -> dict:
         actual_df = execute_candidate(target_conn, candidate_sql)
         actual_rows = len(actual_df)
 
-        # Mode A: We have an authoritative reference SQL (e.g. demo cases)
+        ref_df = None
+        multiset_passed = True
+        expected_rows = actual_rows
+        total_missing = 0
+        total_extra = 0
+        missing_sample: list = []
+        extra_sample: list = []
+        multiset_message = ""
+        proof_gap = not has_executable_proof(oracle_sql, reference_sql, rules_doc)
+
         if reference_sql:
             try:
                 oracle_conn = _load_oracle_db()
                 ref_df = _run_reference_query(reference_sql, oracle_conn)
                 expected_rows = len(ref_df)
                 validation = compare_results(ref_df, actual_df)
+                multiset_passed = validation.passed
+                multiset_message = validation.message
 
                 import collections
                 ref_tuples = [tuple(v) for v in ref_df.itertuples(index=False, name=None)]
                 act_tuples = [tuple(v) for v in actual_df.itertuples(index=False, name=None)]
                 ref_counter = collections.Counter(ref_tuples)
                 act_counter = collections.Counter(act_tuples)
-
                 total_missing = len(list((ref_counter - act_counter).elements()))
                 total_extra = len(list((act_counter - ref_counter).elements()))
-
                 missing_sample = [list(r) for r in (validation.missing_rows or [])[:10]]
                 extra_sample = [list(r) for r in (validation.additional_rows or [])[:10]]
+                proof_gap = False
+            except Exception as exc:
+                multiset_passed = False
+                multiset_message = f"Reference execution failed: {exc}"
+                proof_gap = not has_executable_proof(oracle_sql, "", rules_doc)
 
-                return {
-                    "validation_passed": validation.passed,
-                    "error": "" if validation.passed else validation.message,
-                    "expected_rows": expected_rows,
-                    "actual_rows": actual_rows,
-                    "total_missing": total_missing,
-                    "total_extra": total_extra,
-                    "missing_rows_sample": missing_sample,
-                    "extra_rows_sample": extra_sample,
-                    "validation_report": {
-                        "passed": validation.passed,
-                        "expected_rows": expected_rows,
-                        "actual_rows": actual_rows,
-                        "message": validation.message,
-                    },
-                    "last_event": "measure_completed",
-                }
-            except Exception:
-                # If reference execution encounters column mismatch or invalid syntax,
-                # fall back to candidate execution proof if actual_df succeeded!
-                pass
+        inv_passed, inv_results = evaluate_invariants(oracle_sql, actual_df, ref_df, rules_doc)
+        has_inv = bool(inv_results)
 
-        # Mode B: Custom Query Sandbox Mode (No reference query or custom arbitrary SQL)
-        return {
-            "validation_passed": True,
-            "error": "",
-            "expected_rows": actual_rows,
+        if proof_gap:
+            validation_passed = False
+            error = (
+                "Proof gap: no reference SQL and no applicable invariant checks. "
+                "Provide reference SQL or add proof rules on the Contracts page."
+            )
+        elif reference_sql:
+            validation_passed = multiset_passed and inv_passed
+            if not multiset_passed:
+                error = multiset_message
+            elif not inv_passed:
+                failed = [r["title"] for r in inv_results if not r.get("passed")]
+                error = f"Invariant check failed: {', '.join(failed)}"
+            else:
+                error = ""
+        else:
+            validation_passed = inv_passed
+            error = "" if inv_passed else f"Invariant check failed for {oracle_sql[:40]}..."
+
+        report = {
+            "passed": validation_passed,
+            "expected_rows": expected_rows,
             "actual_rows": actual_rows,
-            "total_missing": 0,
-            "total_extra": 0,
-            "missing_rows_sample": [],
-            "extra_rows_sample": [],
-            "validation_report": {
-                "passed": True,
-                "expected_rows": actual_rows,
-                "actual_rows": actual_rows,
-                "message": f"Sandbox execution verified: {actual_rows} rows returned successfully from DuckDB benchmark.",
-                "is_custom": True,
-            },
+            "message": error or "Parity verified",
+            "proof_gap": proof_gap,
+            "invariant_results": inv_results,
+        }
+        if not reference_sql and has_inv and validation_passed:
+            report["invariants_only"] = True
+
+        return {
+            "validation_passed": validation_passed,
+            "error": error,
+            "expected_rows": expected_rows,
+            "actual_rows": actual_rows,
+            "total_missing": total_missing,
+            "total_extra": total_extra,
+            "missing_rows_sample": missing_sample,
+            "extra_rows_sample": extra_sample,
+            "validation_report": report,
+            "invariant_results": inv_results,
+            "proof_gap": proof_gap,
             "last_event": "measure_completed",
         }
 
-    except UnsafeQueryError as exc:
-        return {
-            "validation_passed": False,
-            "error": f"Safety check failed: {exc}",
-            "expected_rows": 0,
-            "actual_rows": 0,
-            "total_missing": 0,
-            "total_extra": 0,
-            "last_event": "measure_completed",
-        }
-    except Exception as exc:
-        return {
-            "validation_passed": False,
-            "error": f"Execution error: {exc}",
-            "expected_rows": 0,
-            "actual_rows": 0,
-            "total_missing": 0,
-            "total_extra": 0,
-            "last_event": "measure_completed",
-        }
     finally:
         if oracle_conn:
             try:
@@ -379,11 +490,156 @@ def measure_node(state: ModernizationState) -> dict:
                 pass
 
 
+def _enrich_measure_with_candidate_ast(
+    result: dict,
+    candidate_sql: str,
+    reference_sql: str,
+) -> dict:
+    """SQLGlot lint on generated PostgreSQL before/after DuckDB proof."""
+    from src import risk_analyzer
+
+    flags = risk_analyzer.analyze_candidate(candidate_sql)
+    result["candidate_risk_flags"] = risk_analyzer.flags_to_dicts(flags)
+    report = dict(result.get("validation_report") or {})
+    report["candidate_ast_flags_count"] = len(flags)
+    report["candidate_ast_critical"] = any(
+        f.severity == risk_analyzer.Severity.CRITICAL for f in flags
+    )
+    result["validation_report"] = report
+    if reference_sql.strip():
+        result["structural_diff"] = risk_analyzer.structural_diff_summary(
+            reference_sql, candidate_sql
+        )
+    return result
+
+
+def _pick_best_measurement(measurements: list[dict]) -> dict:
+    for m in measurements:
+        if m.get("validation_passed"):
+            return m
+    return min(
+        measurements,
+        key=lambda m: (m.get("total_missing", 0) + m.get("total_extra", 0), m.get("index", 0)),
+    )
+
+
+def measure_node(state: ModernizationState) -> dict:
+    """MEASURE: Sandboxed DuckDB execution and deterministic multiset comparison."""
+    oracle_sql = state.get("oracle_sql", "")
+    reference_sql = (state.get("reference_sql") or "").strip()
+    options = state.get("candidate_options") or []
+    sel_idx = state.get("selected_candidate_index")
+
+    if options and sel_idx is None and len(options) > 1:
+        measurements: list[dict] = []
+        for opt in options:
+            try:
+                m = _measure_candidate(opt["sql"], oracle_sql, reference_sql)
+            except UnsafeQueryError as exc:
+                m = {
+                    "validation_passed": False,
+                    "error": f"Safety check failed: {exc}",
+                    "expected_rows": 0,
+                    "actual_rows": 0,
+                    "total_missing": 0,
+                    "total_extra": 0,
+                    "proof_gap": False,
+                    "invariant_results": [],
+                }
+            except Exception as exc:
+                m = {
+                    "validation_passed": False,
+                    "error": f"Execution error: {exc}",
+                    "expected_rows": 0,
+                    "actual_rows": 0,
+                    "total_missing": 0,
+                    "total_extra": 0,
+                    "proof_gap": False,
+                    "invariant_results": [],
+                }
+            measurements.append({
+                "index": opt.get("index", 0),
+                "label": opt.get("label", ""),
+                "sql": opt["sql"],
+                "explanation": opt.get("explanation", ""),
+                **m,
+            })
+        best = _pick_best_measurement(measurements)
+        any_pass = any(m.get("validation_passed") for m in measurements)
+        out = dict(best)
+        out["candidate_sql"] = best.get("sql", state.get("candidate_sql", ""))
+        out["candidate_measurements"] = measurements
+        out["awaiting_candidate_selection"] = not any_pass
+        out["last_event"] = "measure_completed"
+        if best.get("explanation"):
+            out["explanation"] = best["explanation"]
+        return _enrich_measure_with_candidate_ast(
+            out, out.get("candidate_sql", ""), reference_sql
+        )
+
+    candidate_sql = state.get("candidate_sql", "")
+    if sel_idx is not None and options:
+        for opt in options:
+            if opt.get("index") == sel_idx:
+                candidate_sql = opt["sql"]
+                break
+
+    if not candidate_sql:
+        return {
+            "validation_passed": False,
+            "error": state.get("error") or "Candidate SQL is empty.",
+            "expected_rows": 0,
+            "actual_rows": 0,
+            "total_missing": 0,
+            "total_extra": 0,
+            "proof_gap": False,
+            "invariant_results": [],
+            "last_event": "measure_completed",
+        }
+
+    try:
+        result = _measure_candidate(candidate_sql, oracle_sql, reference_sql)
+        result["awaiting_candidate_selection"] = False
+        return _enrich_measure_with_candidate_ast(result, candidate_sql, reference_sql)
+    except UnsafeQueryError as exc:
+        return {
+            "validation_passed": False,
+            "error": f"Safety check failed: {exc}",
+            "expected_rows": 0,
+            "actual_rows": 0,
+            "total_missing": 0,
+            "total_extra": 0,
+            "proof_gap": False,
+            "invariant_results": [],
+            "last_event": "measure_completed",
+        }
+    except Exception as exc:
+        return {
+            "validation_passed": False,
+            "error": f"Execution error: {exc}",
+            "expected_rows": 0,
+            "actual_rows": 0,
+            "total_missing": 0,
+            "total_extra": 0,
+            "proof_gap": False,
+            "invariant_results": [],
+            "last_event": "measure_completed",
+        }
+
+
 def diagnose_node(state: ModernizationState) -> dict:
     """DIAGNOSE: Record feedback into attempt_history accumulator for self-healing."""
+    err = (state.get("error") or "").strip()
+    if not err and not state.get("validation_passed", False):
+        report = state.get("validation_report") or {}
+        if isinstance(report, dict):
+            err = (report.get("message") or "").strip() or "Row multiset or invariant check failed."
+        else:
+            err = "Row multiset or invariant check failed."
+
     record = {
         "sql":           state.get("candidate_sql", ""),
-        "error":         state.get("error", ""),
+        "error":         err if isinstance(err, str) else str(err),
         "missing_rows":  state.get("missing_rows_sample", []),
         "extra_rows":    state.get("extra_rows_sample", []),
         "total_missing": state.get("total_missing", 0),
@@ -393,10 +649,14 @@ def diagnose_node(state: ModernizationState) -> dict:
     }
 
     passed = state.get("validation_passed", False)
-    return {
+    out: dict = {
         "attempt_history": [record],
         "last_event": "diagnose_healing" if not passed else "passed",
     }
+    if not passed:
+        diag = diagnosis_from_state({**state, "error": record["error"]})
+        out["retry_guidance"] = retry_guidance_dict(diag, state)
+    return out
 
 
 def pass_node(state: ModernizationState) -> dict:
@@ -411,110 +671,87 @@ def pass_node(state: ModernizationState) -> dict:
     else:
         confidence = 0.7
 
+    outcome = "PASS_STEWARD_ASSISTED" if is_human else "PASS"
+
     return {
         "confidence": confidence,
         "needs_human_review": False,
         "human_assisted": is_human,
+        "outcome": outcome,
         "last_event": "passed",
     }
 
 
 def human_review_node(state: ModernizationState) -> dict:
     """ESCALATE: Build forensic dossier when automated attempts are exhausted."""
-    history = state.get("attempt_history", [])
-    last_record = history[-1] if history else {}
-    flags = state.get("risk_flags", [])
-
-    # Diagnostic classification and detailed recommendations
-    classification = "SEMANTIC_OUTPUT_DIVERGENCE"
-    technical_details = ""
-    suggested_hints = []
-    suspect_clause = ""
     tot_missing = state.get("total_missing", 0)
     tot_extra = state.get("total_extra", 0)
     err = state.get("error", "")
     oracle_sql = state.get("oracle_sql", "")
     candidate_sql = state.get("candidate_sql", "")
+    proof_gap = state.get("proof_gap", False)
 
-    if tot_missing > 0 and tot_extra == 0:
-        classification = "OUTER_JOIN_PREDICATE_DISPLACEMENT"
-        technical_details = (
-            f"The candidate query returned {state.get('actual_rows', 0)} rows, which is MISSING {tot_missing} "
-            f"rows present in the {state.get('expected_rows', 0)}-row reference dataset. "
-            "In Oracle, (+) notation in the WHERE clause preserves rows from the primary table even when joined "
-            "table conditions fail. Translating this filter into a standard WHERE clause in PostgreSQL implicitly "
-            "converts the LEFT JOIN into an INNER JOIN, silently discarding records (such as customers with 0 orders)."
+    diag = diagnosis_from_state(state)
+    classification = diag.classification
+    technical_details = diag.technical_details
+    suggested_hints = list(diag.suggested_hints)
+    suspect_clause = diag.suspect_clause
+    attempts = int(state.get("attempts", 1) or 1)
+    awaiting_sel = bool(state.get("awaiting_candidate_selection", False))
+
+    summary = build_dossier_summary(
+        classification=classification,
+        proof_gap=proof_gap,
+        awaiting_candidate_selection=awaiting_sel,
+        attempts=attempts,
+        tot_missing=tot_missing,
+        tot_extra=tot_extra,
+        error=err if isinstance(err, str) else str(err),
+    )
+
+    structural_diff = state.get("structural_diff") or []
+    if not structural_diff and candidate_sql and (state.get("reference_sql") or "").strip():
+        structural_diff = risk_analyzer.structural_diff_summary(
+            (state.get("reference_sql") or "").strip(),
+            candidate_sql,
         )
-        suspect_clause = "WHERE clause filtering on the outer-joined table"
-        suggested_hints = [
-            "Move WHERE filter into LEFT JOIN ... ON clause",
-            "Keep joined table filters in the ON condition so non-matching rows are retained",
-            "Ensure customers with 0 matching orders are preserved"
-        ]
-    elif "date" in err.lower() or "trunc" in err.lower() or "timestamp" in err.lower() or any("date" in f.get("title", "").lower() for f in flags):
-        classification = "DATE_BOUNDARY_TIMEZONE_TRUNCATION"
-        technical_details = (
-            "Date or timestamp boundary condition discrepancy. In Oracle, TO_DATE('YYYY-MM-DD') truncates at midnight (00:00:00). "
-            "A filter like `<= TO_DATE('2021-06-30')` silently drops records created during the rest of that day (up to 23:59:59.999). "
-            "In PostgreSQL, the robust boundary convention is `< DATE '2021-07-01'` (start of next day) or explicit `date_trunc`."
-        )
-        suspect_clause = "<= TO_DATE / date comparison boundary"
-        suggested_hints = [
-            "Use < DATE '2021-07-01' instead of <= TO_DATE('2021-06-30')",
-            "Use date_trunc('quarter', col) and strict day intervals",
-            "Include orders placed up to 23:59:59 on the cutoff date"
-        ]
-    elif "null" in err.lower() or "group" in err.lower() or any("null" in f.get("title", "").lower() for f in flags):
-        classification = "EMPTY_STRING_NULL_EQUIVALENCE"
-        technical_details = (
-            "Oracle treats empty strings '' identically to NULL. In PostgreSQL, '' is a distinct, non-null string value. "
-            "Using bare COALESCE(status, 'STANDARD') fails to map empty strings to 'STANDARD', producing spurious grouping buckets. "
-            "The standard pattern in PostgreSQL is COALESCE(NULLIF(col, ''), 'STANDARD')."
-        )
-        suspect_clause = "COALESCE or status grouping expression"
-        suggested_hints = [
-            "Use COALESCE(NULLIF(col, ''), 'STANDARD') to catch both empty strings and NULLs",
-            "Ensure status grouping aggregates empty strings into the default category"
-        ]
-    elif tot_extra > 0:
-        classification = "CARDINALITY_DUPLICATION"
-        technical_details = (
-            f"The candidate query generated {tot_extra} EXTRA row(s) beyond the expected reference count. "
-            "This typically indicates an unintentional Cartesian product, missing join key, or omitted DISTINCT keyword."
-        )
-        suspect_clause = "JOIN condition or missing DISTINCT"
-        suggested_hints = [
-            "Add DISTINCT to eliminate duplicate rows",
-            "Verify join keys between source and joined tables"
-        ]
-    else:
-        classification = "EXECUTION_OR_SYNTAX_ERROR"
-        technical_details = f"Query execution failed: {err}"
-        suggested_hints = ["Review syntax compatibility and column names"]
+
+    missing_sample = state.get("missing_rows_sample", [])
+    extra_sample = state.get("extra_rows_sample", [])
 
     dossier = {
         "classification":      classification,
-        "summary":             f"Verification failed after {state.get('attempts', 3)} attempts. Row drift: -{tot_missing} missing, +{tot_extra} extra.",
+        "summary":             summary,
         "technical_details":   technical_details,
         "suspect_clause":      suspect_clause,
         "suggested_hints":     suggested_hints,
         "agent_best_guess":    technical_details,
         "legacy_sql":          oracle_sql,
         "business_intent":     state.get("business_intent", ""),
-        "total_attempts":      state.get("attempts", 3),
+        "total_attempts":      attempts,
+        "attempt_count":       attempts,
         "last_candidate_sql":  candidate_sql,
         "last_error":          err,
-        "last_missing_rows":   state.get("missing_rows_sample", []),
-        "last_extra_rows":     state.get("extra_rows_sample", []),
+        "last_missing_rows":   missing_sample,
+        "last_extra_rows":     extra_sample,
+        "missing_rows_sample": missing_sample,
+        "extra_rows_sample":   extra_sample,
         "total_missing":       tot_missing,
         "total_extra":         tot_extra,
         "reference_row_count": state.get("expected_rows", 0),
         "actual_row_count":    state.get("actual_rows", 0),
+        "invariant_results":   state.get("invariant_results", []),
+        "proof_gap":           proof_gap,
+        "candidate_measurements": state.get("candidate_measurements", []),
+        "awaiting_candidate_selection": state.get("awaiting_candidate_selection", False),
+        "candidate_risk_flags": state.get("candidate_risk_flags", []),
+        "structural_diff": state.get("structural_diff", []),
     }
 
     return {
         "needs_human_review": True,
         "confidence": 0.0,
+        "outcome": "HUMAN_REVIEW",
         "dossier": dossier,
         "last_event": "escalate_human_review",
     }
@@ -522,10 +759,22 @@ def human_review_node(state: ModernizationState) -> dict:
 
 # ── Conditional Routing Function ─────────────────────────────────────────────
 
+def route_after_preflight(state: ModernizationState) -> str:
+    if state.get("preflight_required") and not state.get("preflight_acknowledged"):
+        return "preflight_halt_node"
+    return "act_node"
+
+
 def route_after_diagnose(state: ModernizationState) -> str:
     """Evaluates whether to pass, self-heal via act, or escalate to human review."""
     if state.get("validation_passed"):
         return "pass_node"
+
+    if state.get("awaiting_candidate_selection"):
+        return "human_review_node"
+
+    if state.get("proof_gap"):
+        return "human_review_node"
 
     attempts = state.get("attempts", 0)
     max_auto = state.get("max_auto_attempts", MAX_AUTO_ATTEMPTS)
@@ -535,27 +784,45 @@ def route_after_diagnose(state: ModernizationState) -> str:
     return "human_review_node"
 
 
+def route_after_human_review(state: ModernizationState) -> str:
+    if state.get("human_hint"):
+        return "act_node"
+    return END
+
+
 # ── LangGraph Graph Compilation ──────────────────────────────────────────────
+
+GRAPH_CHECKPOINTER = MemorySaver()
+
 
 def create_modernization_graph() -> Any:
     """Constructs and compiles the QueryShift LangGraph workflow."""
     workflow = StateGraph(ModernizationState)
 
-    # 1. Register Nodes
     workflow.add_node("plan_node", plan_node)
+    workflow.add_node("preflight_node", preflight_node)
+    workflow.add_node("preflight_halt_node", preflight_halt_node)
     workflow.add_node("act_node", act_node)
+    workflow.add_node("steward_approval_node", steward_approval_node)
     workflow.add_node("measure_node", measure_node)
     workflow.add_node("diagnose_node", diagnose_node)
     workflow.add_node("pass_node", pass_node)
     workflow.add_node("human_review_node", human_review_node)
 
-    # 2. Register Edges
     workflow.add_edge(START, "plan_node")
-    workflow.add_edge("plan_node", "act_node")
-    workflow.add_edge("act_node", "measure_node")
+    workflow.add_edge("plan_node", "preflight_node")
+    workflow.add_conditional_edges(
+        "preflight_node",
+        route_after_preflight,
+        {
+            "preflight_halt_node": "preflight_halt_node",
+            "act_node": "act_node",
+        },
+    )
+    workflow.add_edge("preflight_halt_node", END)
+    workflow.add_edge("act_node", "steward_approval_node")
+    workflow.add_edge("steward_approval_node", "measure_node")
     workflow.add_edge("measure_node", "diagnose_node")
-
-    # 3. Conditional Self-Healing or Escalation Routing
     workflow.add_conditional_edges(
         "diagnose_node",
         route_after_diagnose,
@@ -565,17 +832,238 @@ def create_modernization_graph() -> Any:
             "human_review_node": "human_review_node",
         },
     )
-
     workflow.add_edge("pass_node", END)
-    workflow.add_edge("human_review_node", END)
+    workflow.add_conditional_edges(
+        "human_review_node",
+        route_after_human_review,
+        {
+            "act_node": "act_node",
+            END: END,
+        },
+    )
 
-    # Compile with memory checkpointer
-    checkpointer = MemorySaver()
-    return workflow.compile(checkpointer=checkpointer)
+    return workflow.compile(
+        checkpointer=GRAPH_CHECKPOINTER,
+        interrupt_after=["steward_approval_node", "human_review_node"],
+    )
 
 
-# Compiled graph singleton
 modernization_graph = create_modernization_graph()
+
+
+def _apply_graph_updates(
+    node_name: str,
+    node_update: dict,
+    final_state: ModernizationState,
+    emit: Callable[[str, dict], None],
+    human_hint: Optional[str],
+) -> None:
+    """Stdout logging + SSE for one LangGraph node update."""
+    final_state.update(node_update)
+
+    if node_name == "plan_node":
+        titles = node_update.get("risk_titles", [])
+        print(f"  \033[1;34m[Node: plan_node]\033[0m Detected {len(titles)} pre-flight hazard(s):")
+        for t in titles:
+            print(f"    • {t}")
+        flags = node_update.get("risk_flags", [])
+        sqlglot_n = sum(1 for f in flags if str(f.get("source", "")).lower() == "sqlglot")
+        rule_n = sum(1 for f in flags if str(f.get("source", "")).lower() != "sqlglot")
+        emit("plan_risks", {
+            "risk_titles": titles,
+            "risk_flags": flags,
+            "risks": titles,
+            "scan_engine": "SQLGlot + Oracle dialect rules",
+            "flag_sources": {"sqlglot": sqlglot_n, "rules": rule_n},
+            "has_transpile_preview": bool(final_state.get("transpile_preview")),
+        })
+    elif node_name == "preflight_node":
+        if node_update.get("preflight_required"):
+            emit("preflight_required", {
+                "questions": node_update.get("preflight_questions", []),
+                "run_id": final_state.get("run_id"),
+            })
+        else:
+            emit("preflight_ok", {"run_id": final_state.get("run_id")})
+    elif node_name == "preflight_halt_node":
+        emit("preflight_halt", {
+            "outcome": "PREFLIGHT_REQUIRED",
+            "questions": final_state.get("preflight_questions", []),
+            "run_id": final_state.get("run_id"),
+        })
+    elif node_name == "act_node":
+        curr = node_update.get("attempts", 1)
+        opts = node_update.get("candidate_options") or final_state.get("candidate_options") or []
+        print(f"  \033[1;33m[Node: act_node]\033[0m Attempt {curr}: Prompting LLM with AST constraints & schemas...")
+        emit("act_start", {
+            "attempt_number": curr,
+            "attempt": curr,
+            "human_hint": human_hint,
+            "is_guided": bool(human_hint),
+            "candidate_sql": final_state.get("candidate_sql", ""),
+            "explanation": final_state.get("explanation", ""),
+            "multi_candidate": len(opts) > 1,
+            "candidate_options": opts,
+            "uses_llm": True,
+        })
+    elif node_name == "steward_approval_node":
+        flags = final_state.get("risk_flags") or []
+        print(
+            f"  \033[1;35m[Node: steward_approval_node]\033[0m "
+            f"Awaiting approval before sandbox execution (attempt {final_state.get('attempts', 1)})"
+        )
+        emit("awaiting_steward_approval", {
+            "run_id": final_state.get("run_id"),
+            "attempt_number": final_state.get("attempts", 1),
+            "candidate_sql": final_state.get("candidate_sql", ""),
+            "explanation": final_state.get("explanation", ""),
+            "candidate_options": final_state.get("candidate_options") or [],
+            "risk_flags": flags[:3],
+            "risk_titles": (final_state.get("risk_titles") or [])[:3],
+        })
+    elif node_name == "measure_node":
+        passed = node_update.get("validation_passed", False)
+        exp_r = node_update.get("expected_rows", 0)
+        act_r = node_update.get("actual_rows", 0)
+        tot_m = node_update.get("total_missing", 0)
+        tot_e = node_update.get("total_extra", 0)
+        measurements = node_update.get("candidate_measurements") or []
+
+        if measurements:
+            emit("candidate_comparison", {
+                "run_id": final_state.get("run_id"),
+                "candidates": measurements,
+                "awaiting_selection": node_update.get("awaiting_candidate_selection", False),
+            })
+
+        if passed:
+            print(f"  \033[1;32m[Node: measure_node]\033[0m Validation PASSED: Expected {exp_r} rows | Actual {act_r} rows (0 diff)")
+        elif node_update.get("proof_gap"):
+            print(
+                f"  \033[1;31m[Node: measure_node]\033[0m PROOF GAP: "
+                f"no reference/invariants — cannot certify (candidate returned {act_r} rows)"
+            )
+        else:
+            print(f"  \033[1;31m[Node: measure_node]\033[0m Multiset DRIFT: Expected {exp_r} rows | Actual {act_r} rows (-{tot_m} missing, +{tot_e} extra)")
+
+        vreport = node_update.get("validation_report") or {}
+        emit("measure_completed", {
+            "attempt_number": final_state.get("attempts", 1),
+            "candidate_sql": final_state.get("candidate_sql", ""),
+            "explanation": final_state.get("explanation", ""),
+            "uses_llm": False,
+            "proof_engine": "DuckDB execute + multiset compare",
+            "passed": passed,
+            "error": node_update.get("error", ""),
+            "total_missing": tot_m,
+            "total_extra": tot_e,
+            "expected_rows": exp_r,
+            "actual_rows": act_r,
+            "validation_message": node_update.get("error", "") or "Parity Verified",
+            "missing_rows_sample": node_update.get("missing_rows_sample", []),
+            "extra_rows_sample": node_update.get("extra_rows_sample", []),
+            "proof_gap": node_update.get("proof_gap", False),
+            "invariant_results": node_update.get("invariant_results", []),
+            "candidate_risk_flags": node_update.get("candidate_risk_flags", []),
+            "structural_diff": node_update.get("structural_diff", []),
+            "validation": {
+                "passed": passed,
+                "expected_rows": exp_r,
+                "actual_rows": act_r,
+                "total_missing": tot_m,
+                "total_extra": tot_e,
+                "message": vreport.get("message") or node_update.get("error", ""),
+                "proof_gap": node_update.get("proof_gap", False),
+                "invariants_only": vreport.get("invariants_only", False),
+                "invariant_results": node_update.get("invariant_results", []),
+            },
+        })
+    elif node_name == "diagnose_node":
+        if not final_state.get("validation_passed"):
+            curr = final_state.get("attempts", 1)
+            if curr < final_state.get("max_auto_attempts", MAX_AUTO_ATTEMPTS):
+                print(f"  \033[1;35m[Edge: route_after_diagnose]\033[0m Conditional branch → act_node (Self-healing Attempt {curr + 1})")
+                miss = final_state.get("total_missing")
+                extra = final_state.get("total_extra")
+                miss_n = miss if miss is not None else 0
+                extra_n = extra if extra is not None else 0
+                emit("diagnose_healing", {
+                    "attempt_number": curr,
+                    "next_attempt": curr + 1,
+                    "message": (
+                        f"Validation failed ({miss_n} missing, {extra_n} extra). "
+                        "LangGraph self-healing edge triggering ActNode..."
+                    ),
+                })
+    elif node_name == "pass_node":
+        conf = node_update.get("confidence", 1.0)
+        print(f"  \033[1;32m[Node: pass_node]\033[0m Proof passed in sandbox (confidence label: {conf:.0%})")
+        print("=" * 68 + "\n")
+        emit("passed", {
+            "attempt_number": final_state.get("attempts", 1),
+            "confidence": conf,
+            "candidate_sql": final_state.get("candidate_sql", ""),
+            "explanation": final_state.get("explanation", ""),
+            "human_assisted": node_update.get("human_assisted", False),
+            "outcome": node_update.get("outcome", "PASS"),
+        })
+    elif node_name == "human_review_node":
+        print(f"  \033[1;31m[Node: human_review_node]\033[0m Escalation dossier compiled ({final_state.get('attempts', 3)} attempts).")
+        print("=" * 68 + "\n")
+        emit("escalate_human_review", {
+            "dossier": node_update.get("dossier", {}),
+            "total_attempts": final_state.get("attempts", 3),
+            "last_error": final_state.get("error", ""),
+            "run_id": final_state.get("run_id"),
+        })
+
+
+def _build_result_from_state(final_state: ModernizationState) -> ModernizationResult:
+    attempt_records = []
+    for h in final_state.get("attempt_history", []):
+        rep = ValidationReport(
+            passed=h.get("passed", False),
+            expected_rows=final_state.get("expected_rows", 0),
+            actual_rows=final_state.get("actual_rows", 0),
+            missing_rows=h.get("missing_rows", []),
+            additional_rows=h.get("extra_rows", []),
+            message=h.get("error", ""),
+        )
+        attempt_records.append(AttemptRecord(
+            attempt_number=h.get("attempt_num", 1),
+            candidate_sql=h.get("sql", ""),
+            explanation=final_state.get("explanation", ""),
+            error=h.get("error", ""),
+            validation=rep,
+            missing_rows=h.get("missing_rows", []),
+            extra_rows=h.get("extra_rows", []),
+            total_missing=h.get("total_missing", 0),
+            total_extra=h.get("total_extra", 0),
+        ))
+
+    passed = final_state.get("validation_passed", False)
+    summary = "Parity verified across multiset comparison." if passed else final_state.get("error", "Validation failed.")
+    outcome = final_state.get("outcome") or ("PASS" if passed else "HUMAN_REVIEW")
+    if final_state.get("preflight_required") and not final_state.get("preflight_acknowledged"):
+        outcome = "PREFLIGHT_REQUIRED"
+
+    return ModernizationResult(
+        target_sql=final_state.get("candidate_sql", ""),
+        explanation=final_state.get("explanation", ""),
+        detected_risks=final_state.get("risk_titles", []),
+        risk_flags=final_state.get("risk_flags", []),
+        validation_summary=summary,
+        correction_attempts=final_state.get("attempts", 1),
+        confidence=final_state.get("confidence", 0.0),
+        needs_human_review=final_state.get("needs_human_review", not passed),
+        attempt_history=attempt_records,
+        reference_row_count=final_state.get("expected_rows", 0),
+        actual_row_count=final_state.get("actual_rows", 0),
+        dossier=final_state.get("dossier", {}),
+        human_assisted=final_state.get("human_assisted", False),
+        outcome=outcome,
+        run_id=final_state.get("run_id", ""),
+    )
 
 
 # ── Public Runner with SSE Event Emission ────────────────────────────────────
@@ -588,6 +1076,7 @@ def modernize_sql(
     target_conn_override: Optional[duckdb.DuckDBPyConnection] = None,
     reference_df_override: Optional[pd.DataFrame] = None,
     event_callback:       Optional[Callable[[str, dict], None]] = None,
+    run_id:               Optional[str] = None,
 ) -> ModernizationResult:
     """Executes modernization through the compiled LangGraph StateGraph engine."""
 
@@ -629,141 +1118,160 @@ def modernize_sql(
                 "passed": False,
             })
 
+    rid = run_id or str(uuid.uuid4())
+    intent = append_preflight_answers(
+        request.business_intent,
+        request.preflight_answers or {},
+    )
+
     state_input: ModernizationState = {
-        "oracle_sql":        request.legacy_sql,
-        "reference_sql":     request.reference_sql or request.legacy_sql,
-        "source_dialect":    request.source_dialect or "oracle",
-        "target_dialect":    request.target_dialect or "postgres",
-        "source_schema":     request.source_schema,
-        "target_schema":     request.target_schema,
-        "schema_mapping":    request.schema_mapping,
-        "business_intent":   request.business_intent,
-        "attempts":          initial_attempts,
-        "max_auto_attempts": max_auto,
-        "human_hint":        human_hint,
-        "attempt_history":   history_dicts,
+        "oracle_sql":              request.legacy_sql,
+        "reference_sql":           (request.reference_sql or "").strip(),
+        "source_dialect":          request.source_dialect or "oracle",
+        "target_dialect":          request.target_dialect or "postgres",
+        "source_schema":           request.source_schema,
+        "target_schema":           request.target_schema,
+        "schema_mapping":          request.schema_mapping,
+        "business_intent":         intent,
+        "preflight_acknowledged":  request.preflight_acknowledged,
+        "preflight_answers":       request.preflight_answers or {},
+        "multi_candidate":         request.multi_candidate,
+        "run_id":                  rid,
+        "attempts":                initial_attempts,
+        "max_auto_attempts":       max_auto,
+        "human_hint":              human_hint,
+        "attempt_history":         history_dicts,
+        "candidate_options":       [],
+        "candidate_measurements":  [],
+        "awaiting_candidate_selection": False,
+        "selected_candidate_index": None,
     }
 
-    config = {"configurable": {"thread_id": f"thread_{hash(request.legacy_sql)}"}}
-    final_state: ModernizationState = state_input
+    emit("run_started", {"run_id": rid})
 
-    # Stream through LangGraph nodes
+    config = {"configurable": {"thread_id": rid}}
+    final_state: ModernizationState = dict(state_input)
+
     for event_chunk in modernization_graph.stream(state_input, config=config, stream_mode="updates"):
         for node_name, node_update in event_chunk.items():
-            final_state.update(node_update)
+            _apply_graph_updates(node_name, node_update, final_state, emit, human_hint)
 
-            # Fire real-time events to UI & stdout terminal
-            if node_name == "plan_node":
-                titles = node_update.get("risk_titles", [])
-                print(f"  \033[1;34m[Node: plan_node]\033[0m Detected {len(titles)} pre-flight hazard(s):")
-                for t in titles:
-                    print(f"    • {t}")
-                emit("plan_risks", {
-                    "risk_titles": titles,
-                    "risk_flags": node_update.get("risk_flags", []),
-                })
-            elif node_name == "act_node":
-                curr = node_update.get("attempts", 1)
-                print(f"  \033[1;33m[Node: act_node]\033[0m Attempt {curr}: Prompting LLM with AST constraints & schemas...")
-                emit("act_start", {
-                    "attempt_number": curr,
-                    "human_hint": human_hint,
-                    "is_guided": bool(human_hint),
-                })
-            elif node_name == "measure_node":
-                passed = node_update.get("validation_passed", False)
-                exp_r = node_update.get("expected_rows", 0)
-                act_r = node_update.get("actual_rows", 0)
-                tot_m = node_update.get("total_missing", 0)
-                tot_e = node_update.get("total_extra", 0)
+    snap = modernization_graph.get_state(config)
+    if snap.next:
+        final_state["outcome"] = "AWAITING_STEWARD_APPROVAL"
+        final_state["needs_human_review"] = False
+        emit("run_paused", {
+            "run_id": rid,
+            "reason": "awaiting_steward_approval",
+            "next": [str(n) for n in snap.next],
+        })
+        return _build_result_from_state(final_state)
 
-                if passed:
-                    print(f"  \033[1;32m[Node: measure_node]\033[0m Validation PASSED: Expected {exp_r} rows | Actual {act_r} rows (0 diff)")
-                else:
-                    print(f"  \033[1;31m[Node: measure_node]\033[0m Multiset DRIFT: Expected {exp_r} rows | Actual {act_r} rows (-{tot_m} missing, +{tot_e} extra)")
+    return _build_result_from_state(final_state)
 
-                emit("measure_completed", {
-                    "attempt_number": final_state.get("attempts", 1),
-                    "candidate_sql": final_state.get("candidate_sql", ""),
-                    "explanation": final_state.get("explanation", ""),
-                    "passed": passed,
-                    "error": node_update.get("error", ""),
-                    "total_missing": tot_m,
-                    "total_extra": tot_e,
-                    "expected_rows": exp_r,
-                    "actual_rows": act_r,
-                    "validation_message": node_update.get("error", "") or "Parity Verified",
-                    "missing_rows_sample": node_update.get("missing_rows_sample", []),
-                    "extra_rows_sample": node_update.get("extra_rows_sample", []),
-                })
-            elif node_name == "diagnose_node":
-                if not final_state.get("validation_passed"):
-                    curr = final_state.get("attempts", 1)
-                    if curr < final_state.get("max_auto_attempts", MAX_AUTO_ATTEMPTS):
-                        print(f"  \033[1;35m[Edge: route_after_diagnose]\033[0m Conditional branch → act_node (Self-healing Attempt {curr + 1})")
-                        emit("diagnose_healing", {
-                            "attempt_number": curr,
-                            "next_attempt": curr + 1,
-                            "message": f"Validation failed ({final_state.get('total_missing')} missing, {final_state.get('total_extra')} extra). LangGraph self-healing edge triggering ActNode...",
-                        })
-            elif node_name == "pass_node":
-                conf = node_update.get("confidence", 1.0)
-                print(f"  \033[1;32m[Node: pass_node]\033[0m Contract satisfied with 100% deterministic accuracy! Confidence: {conf:.0%}")
-                print("=" * 68 + "\n")
-                emit("passed", {
-                    "attempt_number": final_state.get("attempts", 1),
-                    "confidence": conf,
-                    "candidate_sql": final_state.get("candidate_sql", ""),
-                    "explanation": final_state.get("explanation", ""),
-                    "human_assisted": node_update.get("human_assisted", False),
-                })
-            elif node_name == "human_review_node":
-                print(f"  \033[1;31m[Node: human_review_node]\033[0m Automated attempts cap reached ({final_state.get('attempts', 3)}). Dossier compiled for human review.")
-                print("=" * 68 + "\n")
-                emit("escalate_human_review", {
-                    "dossier": node_update.get("dossier", {}),
-                    "total_attempts": final_state.get("attempts", 3),
-                    "last_error": final_state.get("error", ""),
-                })
 
-    # Build AttemptRecords from history
-    attempt_records = []
-    for h in final_state.get("attempt_history", []):
-        rep = ValidationReport(
-            passed=h.get("passed", False),
-            expected_rows=final_state.get("expected_rows", 0),
-            actual_rows=final_state.get("actual_rows", 0),
-            missing_rows=h.get("missing_rows", []),
-            additional_rows=h.get("extra_rows", []),
-            message=h.get("error", ""),
+def continue_modernization_run(
+    run_id: str,
+    human_hint: Optional[str] = None,
+    selected_candidate_index: Optional[int] = None,
+    approved_candidate_sql: Optional[str] = None,
+    event_callback: Optional[Callable[[str, dict], None]] = None,
+) -> ModernizationResult:
+    """Resume a paused run (checkpoint) after escalation or for candidate selection."""
+
+    def emit(name: str, payload: dict):
+        if event_callback:
+            try:
+                event_callback(name, payload)
+            except Exception:
+                pass
+
+    config = {"configurable": {"thread_id": run_id}}
+    snap = modernization_graph.get_state(config)
+    if not snap.values:
+        raise ValueError(f"Unknown or expired run_id: {run_id}")
+
+    final_state: ModernizationState = dict(snap.values)
+    updates: ModernizationState = {"run_id": run_id}
+
+    if human_hint:
+        attempts = final_state.get("attempts", 3)
+        updates["human_hint"] = human_hint
+        updates["max_auto_attempts"] = attempts + 1
+        updates["multi_candidate"] = False
+        updates["candidate_options"] = []
+        updates["awaiting_candidate_selection"] = False
+
+    if selected_candidate_index is not None:
+        updates["selected_candidate_index"] = selected_candidate_index
+        updates["awaiting_candidate_selection"] = False
+        updates["multi_candidate"] = False
+        opts = final_state.get("candidate_options") or []
+        for opt in opts:
+            if opt.get("index") == selected_candidate_index:
+                updates["candidate_sql"] = opt.get("sql", "")
+                updates["explanation"] = opt.get("explanation", "")
+                break
+
+    resume_at_measure = False
+    if approved_candidate_sql is not None:
+        sql = approved_candidate_sql.strip()
+        if not sql:
+            raise ValueError("Approved candidate SQL cannot be empty.")
+        updates["candidate_sql"] = sql
+        updates["candidate_options"] = []
+        updates["awaiting_steward_approval"] = False
+        updates["awaiting_candidate_selection"] = False
+        resume_at_measure = True
+
+    modernization_graph.update_state(config, updates)
+    final_state.update(updates)
+
+    # Resume interrupted run (e.g. after approval gate). Do NOT use as_node="measure_node"
+    # with an empty update — LangGraph treats that as "measure finished" and skips execution.
+    if selected_candidate_index is not None and not human_hint and not resume_at_measure:
+        merged = {**dict(snap.values), **updates}
+        measure_out = measure_node(merged)
+        modernization_graph.update_state(config, measure_out)
+        final_state.update(measure_out)
+        _apply_graph_updates(
+            "measure_node",
+            measure_out,
+            final_state,
+            emit,
+            human_hint or final_state.get("human_hint"),
         )
-        attempt_records.append(AttemptRecord(
-            attempt_number=h.get("attempt_num", 1),
-            candidate_sql=h.get("sql", ""),
-            explanation=final_state.get("explanation", ""),
-            error=h.get("error", ""),
-            validation=rep,
-            missing_rows=h.get("missing_rows", []),
-            extra_rows=h.get("extra_rows", []),
-            total_missing=h.get("total_missing", 0),
-            total_extra=h.get("total_extra", 0),
-        ))
 
-    passed = final_state.get("validation_passed", False)
-    summary = "Parity verified across multiset comparison." if passed else final_state.get("error", "Validation failed.")
+    stream_input = None
 
-    return ModernizationResult(
-        target_sql=final_state.get("candidate_sql", ""),
-        explanation=final_state.get("explanation", ""),
-        detected_risks=final_state.get("risk_titles", []),
-        risk_flags=final_state.get("risk_flags", []),
-        validation_summary=summary,
-        correction_attempts=final_state.get("attempts", 1),
-        confidence=final_state.get("confidence", 0.0),
-        needs_human_review=final_state.get("needs_human_review", not passed),
-        attempt_history=attempt_records,
-        reference_row_count=final_state.get("expected_rows", 0),
-        actual_row_count=final_state.get("actual_rows", 0),
-        dossier=final_state.get("dossier", {}),
-        human_assisted=final_state.get("human_assisted", False),
+    emit("run_resumed", {
+        "run_id": run_id,
+        "human_hint": bool(human_hint),
+        "selected_candidate_index": selected_candidate_index,
+        "steward_approved": resume_at_measure,
+    })
+
+    for event_chunk in modernization_graph.stream(stream_input, config=config, stream_mode="updates"):
+        for node_name, node_update in event_chunk.items():
+            _apply_graph_updates(node_name, node_update, final_state, emit, human_hint or final_state.get("human_hint"))
+
+    snap2 = modernization_graph.get_state(config)
+    if snap2.values:
+        final_state.update(snap2.values)
+    if snap2.next:
+        final_state["outcome"] = "AWAITING_STEWARD_APPROVAL"
+        emit("run_paused", {"run_id": run_id, "reason": "awaiting_steward_approval"})
+
+    return _build_result_from_state(final_state)
+
+
+def validate_candidate_only(
+    request: ModernizationRequest,
+    candidate_sql: str,
+) -> dict:
+    """Run MEASURE proof only (steward-edited SQL path)."""
+    return _measure_candidate(
+        candidate_sql=candidate_sql,
+        oracle_sql=request.legacy_sql,
+        reference_sql=(request.reference_sql or "").strip(),
     )

@@ -1,0 +1,88 @@
+# Parity proof rules — edited by Contracts UI or directly in this file.
+# A rule runs when every trigger_keywords substring appears in the Oracle SQL (case-insensitive).
+version: 1
+rules:
+- id: account_conservation
+  title: Account Conservation Invariant
+  category: Join Semantics
+  severity: CRITICAL
+  description: Never silently drop inactive customers with 0 orders. Outer joins must maintain result
+    row count >= 170.
+  enabled: true
+  trigger_keywords:
+  - customer_id(+)
+  - order_tms(+)
+  checks:
+  - type: min_rows
+    min: 170
+  - type: column_min
+    column: total_orders
+    min: 0
+  sql_check_display: min_rows; column_min
+- id: revenue_conservation
+  title: Revenue Conservation Invariant
+  category: Financial Aggregation
+  severity: CRITICAL
+  description: Sum of gross revenue must match the reference baseline within $0.01.
+  enabled: true
+  trigger_keywords:
+  - trunc(o.order_tms
+  - fiscal_quarter
+  checks:
+  - type: reference_sum_match
+    column: total_revenue
+    tolerance: 0.01
+  sql_check_display: reference_sum_match
+- id: empty_string_null_equivalence
+  title: Empty-String vs NULL Equivalence
+  category: NULL Semantics
+  severity: HIGH
+  description: Status grouping must yield exactly 4 buckets when NULL and empty string map to STANDARD.
+  enabled: true
+  trigger_keywords:
+  - nvl(o.order_status
+  - status_group
+  checks:
+  - type: distinct_count
+    column: status_group
+    equals: 4
+  sql_check_display: distinct_count
+- id: quarter_end_boundary
+  title: Quarter-End Midnight Boundary Rule
+  category: Date & Time Semantics
+  severity: HIGH
+  description: Quarter-end reports must include full cutoff day via half-open interval semantics.
+  enabled: true
+  trigger_keywords:
+  - trunc(o.order_tms
+  - '''q'')'
+  - '2021-06-30'
+  checks:
+  - type: min_rows
+    min: 1
+  sql_check_display: min_rows
+- id: date_math_interval
+  title: Date Math Interval Standardization
+  category: Dialect Translation
+  severity: MEDIUM
+  description: 30-day campaign windows must execute without date arithmetic errors.
+  enabled: true
+  trigger_keywords:
+  - to_date('2021-03-01'
+  - + 30
+  checks:
+  - type: min_rows
+    min: 1
+  sql_check_display: min_rows
+- id: custom_1793015695419
+  trigger_keywords:
+  - from customers
+  checks:
+  - type: min_rows
+    min: 1
+  title: Customer table row sanity (demo)
+  category: Data quality
+  severity: HIGH
+  description: A single-row COUNT(*) result must be returned when counting all customers.
+  enabled: true
+  sql_check_display: min_rows ≥ 1

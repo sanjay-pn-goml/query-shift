@@ -5,6 +5,7 @@ Provides:
 - GET /health              -> Server status
 - POST /modernize          -> Streams Plan->Act->Measure->Diagnose->Correct/Escalate SSE events
 - POST /modernize/retry    -> Streams human-guided retry SSE events
+- POST /modernize/report   -> Comprehensive Markdown parity report export
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -27,9 +28,14 @@ from src.agent import (
     ModernizationResult,
     AttemptRecord,
     modernize_sql,
+    continue_modernization_run,
+    validate_candidate_only,
     ORACLE_DB_PATH,
 )
-from src.risk_analyzer import RiskFlag, Severity
+from src.preflight import assess_preflight
+from src.risk_analyzer import analyze as analyze_risks
+from src.invariants import load_rules, save_rules
+from src.parity_report import build_parity_report_markdown
 
 ROOT = Path(__file__).parent
 LEGACY_SCHEMA = (ROOT / "schemas" / "legacy_schema.sql").read_text()
@@ -128,85 +134,6 @@ CASES = {
         ),
         "risk_hint": "<= TO_DATE('2021-06-30') truncates at midnight → $66.68 revenue drift",
     },
-    "case4": {
-        "id": "case4",
-        "title": "Case 4 — Store Channel Performance (DECODE Trap)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT DECODE(o.store_id, 1, 'FLAGSHIP_STORE', 2, 'ONLINE_STORE', 'SECONDARY_OUTLET') AS store_channel,
-                   COUNT(DISTINCT o.order_id) AS total_orders,
-                   ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_sales
-            FROM   orders o
-            JOIN   order_items oi ON o.order_id = oi.order_id
-            GROUP BY DECODE(o.store_id, 1, 'FLAGSHIP_STORE', 2, 'ONLINE_STORE', 'SECONDARY_OUTLET')
-            ORDER BY gross_sales DESC
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT CASE o.store_id WHEN 1 THEN 'FLAGSHIP_STORE' WHEN 2 THEN 'ONLINE_STORE' ELSE 'SECONDARY_OUTLET' END AS store_channel,
-                   COUNT(DISTINCT o.order_id) AS total_orders,
-                   ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_sales
-            FROM   orders o
-            JOIN   order_items oi ON o.order_id = oi.order_id
-            GROUP BY CASE o.store_id WHEN 1 THEN 'FLAGSHIP_STORE' WHEN 2 THEN 'ONLINE_STORE' ELSE 'SECONDARY_OUTLET' END
-            ORDER BY gross_sales DESC
-        """).strip(),
-        "business_intent": "Classify orders into Flagship (store 1), Online (store 2), and Secondary. Must correctly aggregate all sales items across stores.",
-        "risk_hint": "Oracle DECODE() is proprietary branching syntax; requires translation to ANSI CASE WHEN.",
-    },
-    "case5": {
-        "id": "case5",
-        "title": "Case 5 — Top-10 Spender VIPs (ROWNUM Trap)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT *
-            FROM (
-                SELECT c.customer_id,
-                       c.full_name,
-                       ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_spent
-                FROM   customers c
-                JOIN   orders o ON c.customer_id = o.customer_id
-                JOIN   order_items oi ON o.order_id = oi.order_id
-                GROUP BY c.customer_id, c.full_name
-                ORDER BY total_spent DESC
-            )
-            WHERE ROWNUM <= 10
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT c.customer_id,
-                   c.full_name,
-                   ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_spent
-            FROM   customers c
-            JOIN   orders o ON c.customer_id = o.customer_id
-            JOIN   order_items oi ON o.order_id = oi.order_id
-            GROUP BY c.customer_id, c.full_name
-            ORDER BY total_spent DESC
-            LIMIT 10
-        """).strip(),
-        "business_intent": "Identify the top 10 highest-spending customers across all orders.",
-        "risk_hint": "Oracle ROWNUM evaluates before ORDER BY; requires PostgreSQL LIMIT or window function.",
-    },
-    "case6": {
-        "id": "case6",
-        "title": "Case 6 — 30-Day Campaign Window (Date Math Trap)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT o.store_id,
-                   COUNT(DISTINCT o.order_id) AS orders_in_window
-            FROM   orders o
-            WHERE  o.ordered_at >= TO_DATE('2021-03-01', 'YYYY-MM-DD')
-              AND  o.ordered_at <  TO_DATE('2021-03-01', 'YYYY-MM-DD') + 30
-            GROUP BY o.store_id
-            ORDER BY o.store_id
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT o.store_id,
-                   COUNT(DISTINCT o.order_id) AS orders_in_window
-            FROM   orders o
-            WHERE  o.ordered_at >= TIMESTAMP '2021-03-01 00:00:00'
-              AND  o.ordered_at <  TIMESTAMP '2021-03-01 00:00:00' + INTERVAL '30 days'
-            GROUP BY o.store_id
-            ORDER BY o.store_id
-        """).strip(),
-        "business_intent": "Count orders placed in a 30-day campaign starting on March 1, 2021 by store.",
-        "risk_hint": "Oracle allows date + integer (days); in PostgreSQL this requires explicit + INTERVAL '30 days'.",
-    },
 }
 
 app = FastAPI(title="QueryShift API", version="1.0.0")
@@ -226,6 +153,19 @@ class ModernizePayload(BaseModel):
     business_intent: Optional[str] = ""
     source_dialect: Optional[str] = "oracle"
     target_dialect: Optional[str] = "postgres"
+    preflight_acknowledged: bool = False
+    preflight_answers: dict = {}
+    multi_candidate: bool = True
+
+
+class AttemptHistoryPayload(BaseModel):
+    attempt_number: int
+    candidate_sql: str
+    error: str = ""
+    total_missing: int = 0
+    total_extra: int = 0
+    missing_rows: list = []
+    extra_rows: list = []
 
 
 class RetryPayload(BaseModel):
@@ -234,6 +174,81 @@ class RetryPayload(BaseModel):
     business_intent: Optional[str] = ""
     human_hint: str
     history_count: Optional[int] = 3
+    attempt_history: Optional[list[AttemptHistoryPayload]] = None
+    run_id: Optional[str] = None
+
+
+class SteerPayload(BaseModel):
+    human_hint: str
+
+
+class ApproveCandidatePayload(BaseModel):
+    candidate_sql: Optional[str] = None
+
+
+class SelectCandidatePayload(BaseModel):
+    candidate_index: int
+
+
+class PreflightPayload(BaseModel):
+    oracle_sql: str
+    business_intent: Optional[str] = ""
+
+
+class ValidatePayload(BaseModel):
+    oracle_sql: str
+    reference_sql: Optional[str] = ""
+    business_intent: Optional[str] = ""
+    candidate_sql: str
+
+
+class ParityReportRequest(BaseModel):
+    """Client-assembled run snapshot for exportable Markdown report."""
+
+    run_id: Optional[str] = ""
+    case_id: Optional[str] = ""
+    case_title: Optional[str] = ""
+    oracle_sql: Optional[str] = ""
+    reference_sql: Optional[str] = ""
+    target_sql: Optional[str] = ""
+    candidate_sql: Optional[str] = ""
+    business_intent: Optional[str] = ""
+    explanation: Optional[str] = ""
+    outcome: Optional[str] = ""
+    passed: Optional[bool] = False
+    proof_gap: Optional[bool] = False
+    needs_human_review: Optional[bool] = False
+    attempts: Optional[int] = 1
+    confidence: Optional[float] = None
+    validation_summary: Optional[str] = ""
+    summary: Optional[str] = ""
+    risk_flags: Optional[list] = None
+    validation: Optional[dict] = None
+    dossier: Optional[dict] = None
+    attempt_history: Optional[list] = None
+    candidate_measurements: Optional[list] = None
+    invariant_results: Optional[list] = None
+
+
+class InvariantRulePayload(BaseModel):
+    id: Optional[str] = None
+    title: str
+    category: str = "Business Logic"
+    severity: str = "HIGH"
+    rule: str
+    sqlCheck: Optional[str] = ""
+    enabled: bool = True
+    # Custom proof rules (UI): persisted to schemas/proof_rules.yaml for measure_node
+    triggerKeywords: Optional[str] = None
+    checkType: Optional[str] = None
+    checkMin: Optional[int] = None
+    checkColumn: Optional[str] = None
+    checkEquals: Optional[int] = None
+    checkTolerance: Optional[float] = None
+
+
+class InvariantsPutPayload(BaseModel):
+    rules: list[InvariantRulePayload]
 
 
 @app.get("/health")
@@ -243,6 +258,113 @@ def health():
         "oracle_db_exists": ORACLE_DB_PATH.exists(),
         "cases_count": len(CASES),
     }
+
+
+def _check_from_ui_payload(item: InvariantRulePayload) -> list[dict]:
+    ctype = (item.checkType or "").strip().lower()
+    if not ctype:
+        return []
+    if ctype == "min_rows":
+        return [{"type": "min_rows", "min": int(item.checkMin or 1)}]
+    if ctype == "column_min":
+        col = (item.checkColumn or "").strip()
+        if not col:
+            return []
+        return [{"type": "column_min", "column": col, "min": item.checkMin or 0}]
+    if ctype == "distinct_count":
+        col = (item.checkColumn or "").strip()
+        if not col:
+            return []
+        return [{"type": "distinct_count", "column": col, "equals": int(item.checkEquals or 0)}]
+    if ctype == "reference_sum_match":
+        col = (item.checkColumn or "").strip()
+        if not col:
+            return []
+        return [{
+            "type": "reference_sum_match",
+            "column": col,
+            "tolerance": float(item.checkTolerance if item.checkTolerance is not None else 0.01),
+        }]
+    return []
+
+
+def _ui_rule_from_doc(rule: dict) -> dict:
+    checks = rule.get("checks") or []
+    sql_check = rule.get("sql_check_display") or ""
+    if not sql_check and checks:
+        sql_check = "; ".join(f"{c.get('type')}" for c in checks)
+    triggers = rule.get("trigger_keywords") or []
+    return {
+        "id": rule.get("id"),
+        "title": rule.get("title", ""),
+        "category": rule.get("category", ""),
+        "severity": rule.get("severity", "HIGH"),
+        "rule": rule.get("description", rule.get("rule", "")),
+        "sqlCheck": sql_check or "Deterministic check",
+        "enabled": rule.get("enabled", True),
+        "triggerKeywords": ", ".join(triggers),
+        "checkType": checks[0].get("type") if len(checks) == 1 else "",
+    }
+
+
+def _merge_ui_rules_into_doc(ui_rules: list[InvariantRulePayload]) -> dict:
+    current = load_rules()
+    by_id = {str(r.get("id")): r for r in current.get("rules", [])}
+    merged: list[dict] = []
+    for item in ui_rules:
+        rid = str(item.id) if item.id else f"custom_{abs(hash(item.title)) % 10**8}"
+        base = by_id.get(rid, {
+            "id": rid,
+            "trigger_keywords": [],
+            "checks": [],
+        })
+        base.update({
+            "id": rid,
+            "title": item.title,
+            "category": item.category,
+            "severity": item.severity,
+            "description": item.rule,
+            "enabled": item.enabled,
+            "sql_check_display": item.sqlCheck or base.get("sql_check_display", ""),
+        })
+        if item.triggerKeywords is not None:
+            keys = [k.strip().lower() for k in item.triggerKeywords.split(",") if k.strip()]
+            if keys:
+                base["trigger_keywords"] = keys
+        new_checks = _check_from_ui_payload(item)
+        if new_checks:
+            base["checks"] = new_checks
+        merged.append(base)
+    return {"version": current.get("version", 1), "rules": merged}
+
+
+@app.get("/invariants")
+def get_invariants():
+    doc = load_rules()
+    return {
+        "version": doc.get("version", 1),
+        "rules": [_ui_rule_from_doc(r) for r in doc.get("rules", [])],
+        "count": len(doc.get("rules", [])),
+    }
+
+
+@app.put("/invariants")
+def put_invariants(payload: InvariantsPutPayload):
+    doc = _merge_ui_rules_into_doc(payload.rules)
+    save_rules(doc)
+    return get_invariants()
+
+
+@app.delete("/invariants/{rule_id}")
+def delete_invariant(rule_id: str):
+    doc = load_rules()
+    rules = doc.get("rules") or []
+    kept = [r for r in rules if str(r.get("id")) != rule_id]
+    if len(kept) == len(rules):
+        raise HTTPException(status_code=404, detail=f"Proof rule '{rule_id}' not found")
+    doc["rules"] = kept
+    save_rules(doc)
+    return get_invariants()
 
 
 @app.get("/cases")
@@ -255,7 +377,29 @@ def get_cases():
     }
 
 
-def _run_streaming_agent(request_obj: ModernizationRequest, human_hint: Optional[str] = None):
+def _finished_payload(result: ModernizationResult) -> dict:
+    passed = result.outcome in ("PASS", "PASS_STEWARD_ASSISTED")
+    return {
+        "passed": passed,
+        "run_id": result.run_id,
+        "outcome": result.outcome,
+        "target_sql": result.target_sql,
+        "explanation": result.explanation,
+        "confidence": result.confidence,
+        "attempts": result.correction_attempts,
+        "needs_human_review": result.needs_human_review,
+        "summary": result.validation_summary,
+        "human_assisted": result.human_assisted,
+        "dossier": result.dossier or None,
+    }
+
+
+def _run_streaming_agent(
+    request_obj: ModernizationRequest,
+    human_hint: Optional[str] = None,
+    prev_history: Optional[list[AttemptRecord]] = None,
+    run_id: Optional[str] = None,
+):
     """Generator that runs modernize_sql in a worker thread and yields SSE lines."""
     q = queue.Queue()
 
@@ -267,23 +411,17 @@ def _run_streaming_agent(request_obj: ModernizationRequest, human_hint: Optional
             result = modernize_sql(
                 request=request_obj,
                 human_hint=human_hint,
+                prev_history=prev_history,
                 event_callback=callback,
+                run_id=run_id,
             )
-            # Final completion event
-            q.put({
-                "type": "finished",
-                "payload": {
-                    "passed": not result.needs_human_review,
-                    "target_sql": result.target_sql,
-                    "explanation": result.explanation,
-                    "confidence": result.confidence,
-                    "attempts": result.correction_attempts,
-                    "needs_human_review": result.needs_human_review,
-                    "summary": result.validation_summary,
-                    "human_assisted": result.human_assisted,
-                    "dossier": result.dossier if result.needs_human_review else None,
-                }
-            })
+            if result.outcome == "AWAITING_STEWARD_APPROVAL":
+                q.put({
+                    "type": "run_awaiting_approval",
+                    "payload": {"run_id": result.run_id, "outcome": result.outcome},
+                })
+            else:
+                q.put({"type": "finished", "payload": _finished_payload(result)})
         except Exception as exc:
             q.put({"type": "fatal_error", "payload": {"error": str(exc)}})
         finally:
@@ -303,6 +441,67 @@ def _run_streaming_agent(request_obj: ModernizationRequest, human_hint: Optional
             yield "data: {\"type\": \"heartbeat\"}\n\n"
 
 
+def _run_streaming_continue(
+    run_id: str,
+    human_hint: Optional[str] = None,
+    candidate_index: Optional[int] = None,
+    approved_candidate_sql: Optional[str] = None,
+):
+    q = queue.Queue()
+
+    def callback(event_name: str, payload: dict):
+        q.put({"type": event_name, "payload": payload})
+
+    def worker():
+        try:
+            result = continue_modernization_run(
+                run_id=run_id,
+                human_hint=human_hint,
+                selected_candidate_index=candidate_index,
+                approved_candidate_sql=approved_candidate_sql,
+                event_callback=callback,
+            )
+            if result.outcome == "AWAITING_STEWARD_APPROVAL":
+                q.put({
+                    "type": "run_awaiting_approval",
+                    "payload": {"run_id": result.run_id, "outcome": result.outcome},
+                })
+            else:
+                q.put({"type": "finished", "payload": _finished_payload(result)})
+        except Exception as exc:
+            q.put({"type": "fatal_error", "payload": {"error": str(exc)}})
+        finally:
+            q.put(None)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    while True:
+        try:
+            item = q.get(timeout=120)
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+        except queue.Empty:
+            yield "data: {\"type\": \"heartbeat\"}\n\n"
+
+
+@app.post("/modernize/preflight")
+async def preflight_endpoint(payload: PreflightPayload):
+    flags = analyze_risks(payload.oracle_sql)
+    serialized = [
+        {
+            "title": f.title,
+            "severity": f.severity.value,
+            "category": f.category.value,
+            "description": f.description,
+        }
+        for f in flags
+    ]
+    need, questions = assess_preflight(serialized, payload.business_intent or "")
+    return {"required": need, "questions": questions, "risk_flags": serialized}
+
+
 @app.post("/modernize")
 async def modernize_endpoint(payload: ModernizePayload):
     req = ModernizationRequest(
@@ -314,6 +513,9 @@ async def modernize_endpoint(payload: ModernizePayload):
         schema_mapping=SCHEMA_MAPPING,
         business_intent=payload.business_intent or "",
         reference_sql=payload.reference_sql or "",
+        preflight_acknowledged=payload.preflight_acknowledged,
+        preflight_answers=payload.preflight_answers or {},
+        multi_candidate=payload.multi_candidate,
     )
 
     return StreamingResponse(
@@ -327,8 +529,59 @@ async def modernize_endpoint(payload: ModernizePayload):
     )
 
 
+@app.post("/modernize/{run_id}/approve")
+async def approve_candidate_endpoint(run_id: str, payload: ApproveCandidatePayload):
+    """Steward approved proposed SQL — resume graph at MEASURE (sandbox proof)."""
+    return StreamingResponse(
+        _run_streaming_continue(run_id, approved_candidate_sql=payload.candidate_sql or ""),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/modernize/{run_id}/steer")
+async def steer_endpoint(run_id: str, payload: SteerPayload):
+    return StreamingResponse(
+        _run_streaming_continue(run_id, human_hint=payload.human_hint),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/modernize/{run_id}/select-candidate")
+async def select_candidate_endpoint(run_id: str, payload: SelectCandidatePayload):
+    return StreamingResponse(
+        _run_streaming_continue(run_id, candidate_index=payload.candidate_index),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/modernize/retry")
 async def retry_endpoint(payload: RetryPayload):
+    if payload.run_id:
+        return StreamingResponse(
+            _run_streaming_continue(payload.run_id, human_hint=payload.human_hint),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     req = ModernizationRequest(
         legacy_sql=payload.oracle_sql,
         source_dialect="oracle",
@@ -340,16 +593,32 @@ async def retry_endpoint(payload: RetryPayload):
         reference_sql=payload.reference_sql or "",
     )
 
-    # For retry, we synthesize previous attempt history placeholders so attempt number starts at 4+
-    fake_history = [
-        AttemptRecord(
-            attempt_number=i + 1,
-            candidate_sql="-- Previous auto-attempt",
-            explanation="Failed during automated loop",
-            error="Validation mismatch",
-        )
-        for i in range(payload.history_count or 3)
-    ]
+    prev_history: list[AttemptRecord] = []
+    if payload.attempt_history:
+        for h in payload.attempt_history:
+            prev_history.append(
+                AttemptRecord(
+                    attempt_number=h.attempt_number,
+                    candidate_sql=h.candidate_sql,
+                    explanation="Prior attempt from automated loop",
+                    error=h.error,
+                    missing_rows=h.missing_rows,
+                    extra_rows=h.extra_rows,
+                    total_missing=h.total_missing,
+                    total_extra=h.total_extra,
+                )
+            )
+    else:
+        count = payload.history_count or 3
+        prev_history = [
+            AttemptRecord(
+                attempt_number=i + 1,
+                candidate_sql="-- Previous auto-attempt (no history supplied)",
+                explanation="Failed during automated loop",
+                error="Validation mismatch",
+            )
+            for i in range(count)
+        ]
 
     q = queue.Queue()
 
@@ -361,23 +630,12 @@ async def retry_endpoint(payload: RetryPayload):
             result = modernize_sql(
                 request=req,
                 human_hint=payload.human_hint,
-                prev_history=fake_history,
+                prev_history=prev_history,
                 event_callback=callback,
             )
-            q.put({
-                "type": "finished",
-                "payload": {
-                    "passed": not result.needs_human_review,
-                    "target_sql": result.target_sql,
-                    "explanation": result.explanation,
-                    "confidence": result.confidence,
-                    "attempts": result.correction_attempts,
-                    "needs_human_review": result.needs_human_review,
-                    "summary": result.validation_summary,
-                    "human_assisted": True,
-                    "dossier": result.dossier if result.needs_human_review else None,
-                }
-            })
+            finished = _finished_payload(result)
+            finished["human_assisted"] = True
+            q.put({"type": "finished", "payload": finished})
         except Exception as exc:
             q.put({"type": "fatal_error", "payload": {"error": str(exc)}})
         finally:
@@ -406,3 +664,43 @@ async def retry_endpoint(payload: RetryPayload):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/modernize/report")
+async def parity_report_endpoint(payload: ParityReportRequest):
+    """Build a comprehensive steward-facing parity report (Markdown)."""
+    body = payload.model_dump(exclude_none=True)
+    md = build_parity_report_markdown(body)
+    slug = (body.get("run_id") or "export").replace("/", "-")[:48]
+    return {"markdown": md, "filename": f"parity-report-{slug}.md"}
+
+
+@app.post("/modernize/validate")
+async def validate_endpoint(payload: ValidatePayload):
+    """Measure-only: re-test steward-edited candidate SQL without calling the LLM."""
+    req = ModernizationRequest(
+        legacy_sql=payload.oracle_sql,
+        source_dialect="oracle",
+        target_dialect="postgres",
+        source_schema=LEGACY_SCHEMA,
+        target_schema=TARGET_SCHEMA,
+        schema_mapping=SCHEMA_MAPPING,
+        business_intent=payload.business_intent or "",
+        reference_sql=payload.reference_sql or "",
+    )
+    measure = validate_candidate_only(req, payload.candidate_sql.strip())
+    passed = measure.get("validation_passed", False)
+    outcome = "PASS" if passed else "HUMAN_REVIEW"
+    return {
+        "passed": passed,
+        "outcome": outcome,
+        "candidate_sql": payload.candidate_sql,
+        "validation": measure.get("validation_report"),
+        "error": measure.get("error", ""),
+        "expected_rows": measure.get("expected_rows", 0),
+        "actual_rows": measure.get("actual_rows", 0),
+        "total_missing": measure.get("total_missing", 0),
+        "total_extra": measure.get("total_extra", 0),
+        "proof_gap": measure.get("proof_gap", False),
+        "invariant_results": measure.get("invariant_results", []),
+    }

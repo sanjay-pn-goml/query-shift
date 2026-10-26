@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 
 const TABLE_SCHEMAS = [
@@ -42,51 +42,8 @@ const TABLE_SCHEMAS = [
   }
 ]
 
-const INVARIANT_RULES = [
-  {
-    id: 1,
-    title: 'Account Conservation Invariant',
-    category: 'Join Semantics',
-    severity: 'CRITICAL',
-    rule: 'Never silently drop inactive customers with 0 orders. Outer joins must maintain result row count >= 170.',
-    sqlCheck: 'COUNT(result) >= 170 AND MIN(total_orders) = 0'
-  },
-  {
-    id: 2,
-    title: 'Revenue Conservation Invariant',
-    category: 'Financial Aggregation',
-    severity: 'CRITICAL',
-    rule: 'The sum of gross revenue across all groups must match the authoritative reference baseline within $0.01 precision.',
-    sqlCheck: 'ABS(SUM(candidate_rev) - SUM(ref_rev)) < 0.01'
-  },
-  {
-    id: 3,
-    title: 'Empty-String vs NULL Equivalence',
-    category: 'NULL Semantics',
-    severity: 'HIGH',
-    rule: 'In Oracle, empty string is treated as NULL. In PostgreSQL, translate NVL to COALESCE(NULLIF(col, \'\'), default).',
-    sqlCheck: 'COALESCE(NULLIF(order_status, \'\'), \'STANDARD\')'
-  },
-  {
-    id: 4,
-    title: 'Quarter-End Midnight Boundary Rule',
-    category: 'Date & Time Semantics',
-    severity: 'HIGH',
-    rule: 'Fiscal cutoffs like <= TO_DATE(\'2021-06-30\') must include transactions through 23:59:59 using < DATE \'2021-07-01\'.',
-    sqlCheck: 'ordered_at < DATE \'2021-07-01\''
-  },
-  {
-    id: 5,
-    title: 'Date Math Interval Standardization',
-    category: 'Dialect Translation',
-    severity: 'MEDIUM',
-    rule: 'Oracle allows date + integer (days); PostgreSQL requires explicit interval arithmetic like + INTERVAL \'30 days\'.',
-    sqlCheck: 'ordered_at + INTERVAL \'30 days\''
-  }
-]
-
 const YAML_MAPPING_TEXT = `# ==============================================================================
-# QueryShift Declarative Schema & Dialect Mapping Contract
+# Parity Declarative Schema & Dialect Mapping Contract
 # Source: Oracle 11g/19c  ->  Target: PostgreSQL 16
 # ==============================================================================
 
@@ -134,23 +91,119 @@ semantic_guards:
 
 export default function EnterpriseContext() {
   const [activeTab, setActiveTab] = useState('rules') // 'rules' | 'schemas' | 'mapping'
-  const [rules, setRules] = useState(INVARIANT_RULES)
-  const [newRule, setNewRule] = useState({ title: '', category: 'Business Logic', rule: '', sqlCheck: '' })
+  const [rules, setRules] = useState([])
+  const [rulesDeletingId, setRulesDeletingId] = useState(null)
+  const EMPTY_NEW_RULE = {
+    title: '',
+    category: 'Business Logic',
+    rule: '',
+    sqlCheck: '',
+    triggerKeywords: '',
+    checkType: 'min_rows',
+    checkMin: 1,
+    checkColumn: '',
+    checkEquals: 4,
+  }
+  const [newRule, setNewRule] = useState(EMPTY_NEW_RULE)
   const [showAddModal, setShowAddModal] = useState(false)
+  const [rulesLoading, setRulesLoading] = useState(true)
 
-  const handleAddRule = (e) => {
+  const persistRules = useCallback(async (nextRules) => {
+    const body = {
+      rules: nextRules.map((r) => ({
+        id: r.id != null ? String(r.id) : undefined,
+        title: r.title,
+        category: r.category,
+        severity: r.severity,
+        rule: r.rule,
+        sqlCheck: r.sqlCheck,
+        enabled: r.enabled !== false,
+        triggerKeywords: r.triggerKeywords || undefined,
+        checkType: r.checkType || undefined,
+        checkMin: r.checkMin != null ? r.checkMin : undefined,
+        checkColumn: r.checkColumn || undefined,
+        checkEquals: r.checkEquals != null ? r.checkEquals : undefined,
+      })),
+    }
+    const res = await fetch('/api/invariants', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (res.ok) {
+      const data = await res.json()
+      if (data?.rules?.length) setRules(data.rules)
+    }
+  }, [])
+
+  useEffect(() => {
+    fetch('/api/invariants')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.rules?.length) setRules(data.rules)
+      })
+      .catch(() => {})
+      .finally(() => setRulesLoading(false))
+  }, [])
+
+  const handleDeleteRule = async (rule) => {
+    const id = rule?.id != null ? String(rule.id) : ''
+    if (!id) return
+    const label = rule.title || id
+    if (!window.confirm(`Remove proof rule "${label}" from proof_rules.yaml?`)) return
+    setRulesDeletingId(id)
+    try {
+      const res = await fetch(`/api/invariants/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      if (res.ok) {
+        const data = await res.json()
+        setRules(data?.rules ?? [])
+      } else {
+        const next = rules.filter((r) => String(r.id) !== id)
+        setRules(next)
+        await persistRules(next)
+      }
+    } catch {
+      const next = rules.filter((r) => String(r.id) !== id)
+      setRules(next)
+      await persistRules(next)
+    } finally {
+      setRulesDeletingId(null)
+    }
+  }
+
+  const closeAddModal = useCallback(() => {
+    setShowAddModal(false)
+    setNewRule(EMPTY_NEW_RULE)
+  }, [])
+
+  const openAddModal = useCallback(() => {
+    setNewRule(EMPTY_NEW_RULE)
+    setShowAddModal(true)
+  }, [])
+
+  const handleAddRule = async (e) => {
     e.preventDefault()
     if (!newRule.title || !newRule.rule) return
-    setRules(prev => [...prev, {
-      id: Date.now(),
+    const next = [...rules, {
+      id: `custom_${Date.now()}`,
       title: newRule.title,
       category: newRule.category || 'Custom Rule',
       severity: 'HIGH',
       rule: newRule.rule,
-      sqlCheck: newRule.sqlCheck || 'Deterministic Check'
-    }])
-    setNewRule({ title: '', category: 'Business Logic', rule: '', sqlCheck: '' })
-    setShowAddModal(false)
+      sqlCheck: newRule.sqlCheck || newRule.checkType || 'Deterministic check',
+      triggerKeywords: newRule.triggerKeywords,
+      checkType: newRule.checkType,
+      checkMin: Number(newRule.checkMin) || 1,
+      checkColumn: newRule.checkColumn,
+      checkEquals: Number(newRule.checkEquals) || 4,
+    }]
+    setRules(next)
+    closeAddModal()
+    try {
+      await persistRules(next)
+    } catch {
+      /* keep local state if API unavailable */
+    }
   }
 
   return (
@@ -168,20 +221,13 @@ export default function EnterpriseContext() {
         gap: '16px'
       }}>
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-            <span className="mono-label" style={{ color: 'var(--accent)', fontSize: '11px', letterSpacing: '0.1em' }}>
-              CONTRACT REPOSITORY &bull; SLIDE 8 EVIDENCE STANDARD
-            </span>
-            <span className="chip chip-ok" style={{ fontSize: '10.5px' }}>
-              DuckDB Benchmark Active (2,467 Records)
-            </span>
-          </div>
           <h1 style={{ fontSize: '26px', fontWeight: 500, letterSpacing: '-0.02em', color: 'var(--fg)', margin: 0 }}>
-            Enterprise Migration Contracts &amp; Invariants
+            Migration proof contracts
           </h1>
           <p style={{ fontSize: '13.5px', color: 'var(--fg-soft)', marginTop: '4px', maxWidth: '720px' }}>
-            Before migrating queries, enterprises provide DDL schemas, declarative column mappings, and mathematical invariants. 
-            The QueryShift agent enforces these contracts deterministically.
+            Migration engineers define schemas, column mappings, and{' '}
+            <strong style={{ fontWeight: 600, color: 'var(--fg)' }}>proof rules</strong> that must hold after Oracle→PostgreSQL translation.
+            Parity enforces them deterministically in the Workbench—LLM proposes SQL; proof decides pass/fail.
           </p>
         </div>
 
@@ -198,7 +244,7 @@ export default function EnterpriseContext() {
             onClick={() => setActiveTab('rules')}
             style={{ height: '30px', padding: '0 16px', fontSize: '12.5px' }}
           >
-            Client Business Invariants ({rules.length})
+            Proof rules ({rulesLoading ? '…' : rules.length})
           </button>
           <button 
             className={`seg ${activeTab === 'schemas' ? 'on' : ''}`}
@@ -218,11 +264,11 @@ export default function EnterpriseContext() {
 
         {activeTab === 'rules' && (
           <button 
-            onClick={() => setShowAddModal(true)} 
+            onClick={openAddModal}
             className="btn-ghost" 
             style={{ padding: '6px 14px', fontSize: '12px', border: '1px solid var(--hairline-2)' }}
           >
-            + Add Custom Invariant Rule
+            + Add custom proof rule
           </button>
         )}
       </div>
@@ -230,6 +276,9 @@ export default function EnterpriseContext() {
       {/* ── TAB 1: CLIENT BUSINESS INVARIANTS ─────────────────────────── */}
       {activeTab === 'rules' && (
         <div>
+          <p className="mono" style={{ fontSize: '11px', color: 'var(--fg-muted)', marginBottom: '14px' }}>
+            Source of truth: <code style={{ fontSize: '11px' }}>schemas/proof_rules.yaml</code> — add or delete rules here; the file updates on save.
+          </p>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: '14px', marginBottom: '24px' }}>
             {rules.map((rule) => (
               <div 
@@ -246,13 +295,25 @@ export default function EnterpriseContext() {
                 }}
               >
                 <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
                     <span className="mono-label" style={{ fontSize: '10px', color: 'var(--accent-2)' }}>
                       {rule.category}
                     </span>
-                    <span className={`chip chip-${rule.severity === 'CRITICAL' ? 'bad' : rule.severity === 'HIGH' ? 'warn' : 'info'}`} style={{ fontSize: '10px' }}>
-                      {rule.severity}
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span className={`chip chip-${rule.severity === 'CRITICAL' ? 'bad' : rule.severity === 'HIGH' ? 'warn' : 'info'}`} style={{ fontSize: '10px' }}>
+                        {rule.severity}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="Remove from proof_rules.yaml"
+                        disabled={rulesDeletingId === String(rule.id)}
+                        onClick={() => handleDeleteRule(rule)}
+                        style={{ padding: '2px 8px', fontSize: '10px', color: 'var(--bad)', border: '1px solid var(--hairline)' }}
+                      >
+                        {rulesDeletingId === String(rule.id) ? '…' : 'Delete'}
+                      </button>
+                    </div>
                   </div>
                   <h3 style={{ fontSize: '14.5px', fontWeight: 600, color: 'var(--fg)', marginBottom: '6px' }}>
                     {rule.title}
@@ -260,6 +321,11 @@ export default function EnterpriseContext() {
                   <p style={{ fontSize: '12.5px', color: 'var(--fg-soft)', lineHeight: 1.45, marginBottom: '12px' }}>
                     {rule.rule}
                   </p>
+                  {rule.triggerKeywords ? (
+                    <p className="mono" style={{ fontSize: '10.5px', color: 'var(--fg-muted)', marginBottom: '8px', lineHeight: 1.4 }}>
+                      Applies when Oracle SQL contains: {rule.triggerKeywords}
+                    </p>
+                  ) : null}
                 </div>
 
                 <div style={{ 
@@ -271,69 +337,11 @@ export default function EnterpriseContext() {
                   fontSize: '11px', 
                   color: 'var(--ok)' 
                 }}>
-                  Rule Check: {rule.sqlCheck}
+                  Proof check: {rule.sqlCheck}
                 </div>
               </div>
             ))}
           </div>
-
-          {/* Add Invariant Modal / Drawer */}
-          {showAddModal && (
-            <div style={{ 
-              background: 'var(--surface-2)', 
-              border: '1px solid var(--hairline-2)', 
-              borderRadius: '8px', 
-              padding: '18px 22px', 
-              marginBottom: '24px',
-              maxWidth: '680px' 
-            }}>
-              <h3 style={{ fontSize: '15px', color: 'var(--fg)', marginBottom: '10px' }}>
-                Add Client Invariant Rule
-              </h3>
-              <form onSubmit={handleAddRule} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <div style={{ display: 'flex', gap: '10px' }}>
-                  <input 
-                    type="text"
-                    value={newRule.title}
-                    onChange={(e) => setNewRule({ ...newRule, title: e.target.value })}
-                    placeholder="Rule Title (e.g. Total Revenue Conservation)"
-                    style={{ flex: 1, background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '4px', padding: '8px 10px', fontSize: '12px' }}
-                    required
-                  />
-                  <input 
-                    type="text"
-                    value={newRule.category}
-                    onChange={(e) => setNewRule({ ...newRule, category: e.target.value })}
-                    placeholder="Category (e.g. Financial Invariant)"
-                    style={{ width: '220px', background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '4px', padding: '8px 10px', fontSize: '12px' }}
-                  />
-                </div>
-                <textarea 
-                  value={newRule.rule}
-                  onChange={(e) => setNewRule({ ...newRule, rule: e.target.value })}
-                  placeholder="Describe the invariant rule and how semantic preservation must be validated..."
-                  rows={2}
-                  style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '4px', padding: '8px 10px', fontSize: '12px', resize: 'vertical' }}
-                  required
-                />
-                <input 
-                  type="text"
-                  value={newRule.sqlCheck}
-                  onChange={(e) => setNewRule({ ...newRule, sqlCheck: e.target.value })}
-                  placeholder="SQL assertion or mathematical condition (e.g. sum(revenue) == reference_sum)"
-                  style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '4px', padding: '8px 10px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
-                />
-                <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '6px' }}>
-                  <button type="button" onClick={() => setShowAddModal(false)} className="btn-ghost" style={{ padding: '6px 14px', fontSize: '12px' }}>
-                    Cancel
-                  </button>
-                  <button type="submit" className="btn-primary" style={{ padding: '6px 16px', fontSize: '12px' }}>
-                    Save Rule to Contract
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
         </div>
       )}
 
@@ -450,10 +458,10 @@ export default function EnterpriseContext() {
       }}>
         <div>
           <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--fg)' }}>
-            Contracts Verified &amp; Ready for Execution
+            Proof contracts ready for the Workbench
           </div>
           <div style={{ fontSize: '12px', color: 'var(--fg-soft)', marginTop: '2px' }}>
-            Run modernization in the Workbench with automated AST risk analysis, DuckDB sandboxing, and multiset proof.
+            Run modernization with dialect scan, custom proof rules, DuckDB execution, and multiset or rule-based verification.
           </div>
         </div>
 
@@ -461,6 +469,177 @@ export default function EnterpriseContext() {
           Open Modernization Workbench &rarr;
         </Link>
       </div>
+
+      {showAddModal && (
+        <div
+          role="presentation"
+          onClick={closeAddModal}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: '24px',
+          }}
+        >
+          <div
+            role="dialog"
+            aria-labelledby="add-proof-rule-title"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: 'var(--surface)',
+              border: '1px solid var(--hairline-2)',
+              borderRadius: '10px',
+              maxWidth: '680px',
+              width: '100%',
+              padding: '22px 24px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              boxShadow: '0 16px 48px rgba(0,0,0,0.2)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginBottom: '14px' }}>
+              <div>
+                <h3 id="add-proof-rule-title" style={{ fontSize: '18px', margin: 0, color: 'var(--fg)', fontWeight: 600, letterSpacing: '-0.02em' }}>
+                  Add custom proof rule
+                </h3>
+                <p style={{ fontSize: '12.5px', color: 'var(--fg-soft)', marginTop: '6px', lineHeight: 1.45 }}>
+                  Saved to <code style={{ fontSize: '11px' }}>schemas/proof_rules.yaml</code>. Enforced when you approve and run proof in the Workbench.
+                </p>
+              </div>
+              <button type="button" className="btn-ghost" onClick={closeAddModal} aria-label="Close" style={{ padding: '4px 10px', fontSize: '18px', lineHeight: 1 }}>
+                ×
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ fontSize: '11px', padding: '4px 10px', marginBottom: '14px' }}
+              onClick={() => setNewRule({
+                ...EMPTY_NEW_RULE,
+                title: 'Sandbox customer cardinality',
+                category: 'Data quality',
+                rule: 'COUNT(*) of customers must be at least 170 in the sandbox ledger.',
+                triggerKeywords: 'from customers, count(',
+                checkType: 'column_min',
+                checkColumn: 'customer_count',
+                checkMin: 170,
+                sqlCheck: 'column_min(customer_count) ≥ 170',
+              })}
+            >
+              Load sample inputs for testing
+            </button>
+            <form onSubmit={handleAddRule} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  value={newRule.title}
+                  onChange={(e) => setNewRule({ ...newRule, title: e.target.value })}
+                  placeholder="Rule title (e.g. Total revenue must match reference)"
+                  style={{ flex: 1, minWidth: '200px', background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px' }}
+                  required
+                />
+                <input
+                  type="text"
+                  value={newRule.category}
+                  onChange={(e) => setNewRule({ ...newRule, category: e.target.value })}
+                  placeholder="Category (e.g. Financial aggregation)"
+                  style={{ width: '220px', background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px' }}
+                />
+              </div>
+              <textarea
+                value={newRule.rule}
+                onChange={(e) => setNewRule({ ...newRule, rule: e.target.value })}
+                placeholder="What must stay true after modernization? (e.g. inactive customers still appear with zero orders)"
+                rows={2}
+                style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px', resize: 'vertical' }}
+                required
+              />
+              <input
+                type="text"
+                value={newRule.triggerKeywords}
+                onChange={(e) => setNewRule({ ...newRule, triggerKeywords: e.target.value })}
+                placeholder="Apply when Oracle SQL contains (comma-separated) e.g. from customers"
+                style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+                required
+              />
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <label style={{ fontSize: '11px', color: 'var(--fg-soft)', display: 'flex', flexDirection: 'column', gap: '4px', flex: 1, minWidth: '140px' }}>
+                  Check type
+                  <select
+                    value={newRule.checkType}
+                    onChange={(e) => setNewRule({ ...newRule, checkType: e.target.value })}
+                    style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px' }}
+                  >
+                    <option value="min_rows">Result row count (min_rows)</option>
+                    <option value="column_min">Column minimum (column_min)</option>
+                    <option value="distinct_count">Distinct values (distinct_count)</option>
+                  </select>
+                </label>
+                {(newRule.checkType === 'min_rows') && (
+                  <label style={{ fontSize: '11px', color: 'var(--fg-soft)', display: 'flex', flexDirection: 'column', gap: '4px', width: '120px' }}>
+                    Min rows
+                    <input
+                      type="number"
+                      min={0}
+                      value={newRule.checkMin}
+                      onChange={(e) => setNewRule({ ...newRule, checkMin: e.target.value })}
+                      style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px' }}
+                    />
+                  </label>
+                )}
+                {(newRule.checkType === 'column_min' || newRule.checkType === 'distinct_count') && (
+                  <>
+                    <label style={{ fontSize: '11px', color: 'var(--fg-soft)', display: 'flex', flexDirection: 'column', gap: '4px', flex: 1, minWidth: '120px' }}>
+                      Column name
+                      <input
+                        type="text"
+                        value={newRule.checkColumn}
+                        onChange={(e) => setNewRule({ ...newRule, checkColumn: e.target.value })}
+                        placeholder="e.g. total_orders"
+                        style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px' }}
+                        required
+                      />
+                    </label>
+                    <label style={{ fontSize: '11px', color: 'var(--fg-soft)', display: 'flex', flexDirection: 'column', gap: '4px', width: '120px' }}>
+                      {newRule.checkType === 'distinct_count' ? 'Equals' : 'Min value'}
+                      <input
+                        type="number"
+                        value={newRule.checkType === 'distinct_count' ? newRule.checkEquals : newRule.checkMin}
+                        onChange={(e) => setNewRule(
+                          newRule.checkType === 'distinct_count'
+                            ? { ...newRule, checkEquals: e.target.value }
+                            : { ...newRule, checkMin: e.target.value },
+                        )}
+                        style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px' }}
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+              <input
+                type="text"
+                value={newRule.sqlCheck}
+                onChange={(e) => setNewRule({ ...newRule, sqlCheck: e.target.value })}
+                placeholder="Optional note for your team (e.g. row count ≥ 170, revenue within $0.01)"
+                style={{ background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', padding: '9px 11px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+              />
+              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '8px' }}>
+                <button type="button" onClick={closeAddModal} className="btn-ghost" style={{ padding: '7px 14px', fontSize: '12px' }}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn-primary" style={{ padding: '7px 16px', fontSize: '12px' }}>
+                  Save proof rule
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
     </div>
   )
