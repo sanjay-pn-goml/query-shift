@@ -1,186 +1,172 @@
-# QueryShift participant starter pack
+# Parity
 
-> **Choose the use case. Modernize the query. Preserve the meaning. Prove the
-> result.**
+**Your agent for legacy SQL to verified execution.**
 
-QueryShift is now a generic challenge. Your team selects an approved enterprise
-domain and source-to-target SQL modernization scenario. Every team follows the
-same technical minimums and proof standard.
+Parity modernizes Oracle SQL for PostgreSQL, detects semantic differences, and proves correctness through **independent execution** and **deterministic result comparison**—not model confidence scores.
 
-## What you must build
+Built for the QueryShift challenge as a full-stack demo: **LangGraph agent**, **FastAPI** backend, **React** workbench, **DuckDB** sandbox, and **YAML proof contracts**.
 
-A bounded agentic workflow that:
+---
 
-1. accepts legacy SQL, schemas, mappings, and target dialect;
-2. identifies migration risks;
-3. produces target SQL;
-4. validates behavior deterministically;
-5. diagnoses a mismatch;
-6. corrects within a bounded retry policy or requests human review;
-7. explains the outcome and remaining risk.
+## What it does
 
-You must implement at least three non-trivial query cases and cover:
+| Capability | Description |
+|------------|-------------|
+| **Dialect scan** | Static Oracle risk analysis (SQLGlot + rules): outer join `(+)`, NULL/empty string, date boundaries, etc. |
+| **Translation** | LLM generates PostgreSQL using schema mapping, risk context, and applicable proof rules in the prompt. |
+| **Approve, then execute** | Graph **interrupts** before sandbox run; you review/edit SQL, then proof runs in DuckDB. |
+| **Multiset diff** | Compares candidate vs reference result sets (missing/extra rows with samples). |
+| **Proof rules** | `schemas/proof_rules.yaml`—rules trigger on Oracle SQL patterns; enforced at measure time. |
+| **Auto-retry** | Up to 3 attempts with diagnosis-driven retry guidance; else **human review** dossier. |
+| **Parity report** | Export Markdown evidence from the workbench. |
 
-- a date or time-semantic risk;
-- a NULL, type, or aggregation risk;
-- a join-semantic risk;
-- one silent failure that executes but returns the wrong result.
+---
 
-## Pack structure
+## User-facing app
+
+| Route | Page |
+|-------|------|
+| `/` | Landing — product story + animated workbench loop |
+| `/contracts` | Proof rules (YAML), DDL schemas, schema mapping |
+| `/workbench` | Run modernization: Oracle SQL, reference SQL, SSE terminal, proof & human-review tabs |
+
+---
+
+## Agent flow (backend)
+
+```text
+plan (risk scan)
+  → preflight (optional halt if intent too thin)
+  → act (LLM translate; optional 3 variants on risky attempt 1)
+  → steward approval  ← INTERRUPT (UI modal)
+  → measure (DuckDB + multiset + proof rules)
+  → diagnose
+       → pass
+       → act (retry, max 3)
+       → human review  ← INTERRUPT (hint / edited SQL)
+```
+
+State is checkpointed with LangGraph **`MemorySaver`**; resume via `run_id` (`/approve`, `/steer`, `/retry`).
+
+**Proof modes:**
+
+1. **Reference parity** — User or demo case supplies Postgres reference SQL; multiset compare.
+2. **Rules only** — Matching YAML rules run on the candidate DataFrame (no reference).
+3. **Both** — e.g. quarter-end revenue case (reference sum + rules).
+
+**Proof gap** — No reference and no triggered rules → cannot certify; UI prompts Contracts or reference SQL.
+
+---
+
+## Demo cases (Workbench)
+
+Preloaded via `GET /cases` (Cases **1–3**):
+
+| Case | Focus |
+|------|--------|
+| **1** | Inactive customer audit — `(+)` join must keep **170** rows |
+| **2** | Surcharge by status — NULL/`''` → **4** status buckets |
+| **3** | Quarter-end revenue — full June 30; revenue within **$0.01** of reference |
+
+Sandbox database: **`queryshift_oracle.duckdb`** (retail `customers`, `orders`, `order_items`).
+
+---
+
+## Project layout
 
 ```text
 starter-pack/
-├── challenge_requirements.json
-├── USE_CASE_PROPOSAL_TEMPLATE.md
-├── SUBMISSION_TEMPLATE.md
-├── examples/
-│   └── retail-oracle-to-postgresql/  # Optional harness demonstration
+├── api.py                 # FastAPI routes + SSE streaming
+├── queryshift_oracle.duckdb
+├── schemas/
+│   ├── legacy_schema.sql
+│   ├── target_schema.sql
+│   ├── schema_mapping.yaml
+│   └── proof_rules.yaml   # Proof contracts (UI + engine)
 ├── src/
-│   ├── agent.py                      # Suggested implementation boundary
-│   ├── database.py                   # Configurable local DB + SQL guard
-│   └── validator.py                  # Deterministic result comparison
+│   ├── agent.py           # LangGraph modernization graph
+│   ├── risk_analyzer.py   # Oracle scan + transpile preview
+│   ├── llm_client.py      # Translate + multi-variant strategies
+│   ├── invariants.py      # YAML proof rules evaluation
+│   ├── diagnosis.py       # Failure classification + retry hints
+│   ├── parity_report.py   # Markdown parity export
+│   ├── preflight.py
+│   └── prompts.py
+├── frontend/              # Vite + React (Landing, Contracts, Workbench)
+├── tests/
 ├── scripts/
-│   ├── setup_db.py
-│   ├── validate.py
-│   └── smoke_test_openai.py
-└── tests/test_harness.py
+└── examples/retail-oracle-to-postgresql/
 ```
 
-The retail example is not the event solution and has no special scoring
-advantage. It only demonstrates how to configure and call the generic harness.
+---
 
 ## Setup
 
-Python 3.11 or newer is recommended.
+**Requirements:** Python 3.11+, Node 18+ (frontend), OpenAI API key for translation.
 
 ```bash
 cd starter-pack
 python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+cp .env.example .env        # add OPENAI_API_KEY; never commit .env
 ```
 
-Activate the environment:
+**Backend:**
 
 ```bash
-# macOS/Linux
-source .venv/bin/activate
-
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
+uvicorn api:app --reload --port 8000
 ```
 
-Install and test:
+**Frontend** (proxies `/api` → backend):
 
 ```bash
-python -m pip install -r requirements.txt
-python -m pytest -q
+cd frontend && npm install && npm run dev
 ```
 
-Expected result:
+Open the URL Vite prints (typically `http://localhost:5173`).
 
-```text
-3 passed
-```
-
-## Model API check
-
-Copy the environment template and add credentials through the approved secure
-process:
+**Tests:**
 
 ```bash
-cp .env.example .env
+python -m pytest tests/ -q
+```
+
+**Optional — model smoke test:**
+
+```bash
 python scripts/smoke_test_openai.py
 ```
 
-Never commit `.env`, print a key, or place credentials in source code.
+---
 
-## Try the optional validation example
+## API (summary)
 
-Create a local DuckDB database:
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/health`, `/cases` | Status and demo cases |
+| GET/PUT/DELETE | `/invariants`, `/invariants/{id}` | Proof rules ↔ YAML |
+| POST | `/modernize` | Start run (SSE) |
+| POST | `/modernize/{run_id}/approve` | Resume after approval modal |
+| POST | `/modernize/{run_id}/steer`, `/modernize/retry` | Human hint / retry |
+| POST | `/modernize/validate` | Measure only (no LLM) |
+| POST | `/modernize/report` | Parity report Markdown |
 
-```bash
-python scripts/setup_db.py \
-  examples/retail-oracle-to-postgresql/target_schema.sql \
-  --seed examples/retail-oracle-to-postgresql/seed_target.sql \
-  --database queryshift.duckdb \
-  --replace
-```
-
-Validate the example translation:
-
-```bash
-python scripts/validate.py \
-  examples/retail-oracle-to-postgresql/translated_example.sql \
-  examples/retail-oracle-to-postgresql/expected_result.csv \
-  --schema examples/retail-oracle-to-postgresql/target_schema.sql \
-  --seed examples/retail-oracle-to-postgresql/seed_target.sql
-```
-
-The validator:
-
-- checks column names case-insensitively;
-- compares rows as an unordered multiset;
-- preserves duplicate-row counts;
-- treats NULL only as NULL;
-- normalizes dates;
-- rounds numeric values to six decimal places;
-- reports missing and additional examples.
-
-DuckDB is optional. Teams may use another repeatable execution environment and
-reuse only the comparison library.
-
-## First event deliverable
-
-Complete `USE_CASE_PROPOSAL_TEMPLATE.md` and submit it by Friday at 11:00 AM.
-The approved contract becomes your team's judging baseline.
-
-Good scope:
-
-- one business domain;
-- one source-to-target pairing;
-- three strong query cases;
-- clear acceptance evidence;
-- a working flow by Friday;
-- extension points that can be explained honestly.
-
-Bad scope:
-
-- “supports every database” without proof;
-- a syntax-only find-and-replace tool;
-- a toy query with no migration risk;
-- a production-data dependency;
-- a platform requiring judges to obtain unavailable paid access.
-
-## Suggested repository layout
-
-```text
-your-team/
-├── README.md
-├── use-case-contract.md
-├── src/
-├── schemas/
-├── cases/
-│   ├── case-01/
-│   ├── case-02/
-│   └── case-03/
-├── tests/
-├── evidence/
-└── SUBMISSION.md
-```
-
-For every case, retain the legacy query, generated target query, expected
-behavior, validation report, and important agent decisions.
+---
 
 ## Safety baseline
 
-- execute generated SQL as read-only;
-- use time, row, and retry limits;
-- block DDL, DML, extension loading, and external access unless explicitly
-  required and safely isolated;
-- fail explicitly on unsupported inputs;
-- use synthetic, public, or approved data only;
-- redact prompts and traces before sharing them.
+- Read-only SQL execution in DuckDB for proof runs.
+- Bounded auto-retries; explicit human review on exhaustion or proof gap.
+- Synthetic retail data only in the bundled sandbox.
+- Do not commit `.env` or credentials.
 
-## Final submission
+---
 
-Use `SUBMISSION_TEMPLATE.md`. Provide exact setup commands, validation evidence,
-known limitations, and a final commit or tag.
+## Hackathon artifacts
+
+- **`SUBMISSION_TEMPLATE.md`** — final submission checklist  
+- **`USE_CASE_PROPOSAL.md`** — use case contract (retail Oracle → PostgreSQL)  
+- **`challenge_requirements.json`** — event minimums  
+
+The retail example under `examples/` illustrates harness patterns; **Parity** is the integrated product implementation in this repo.
