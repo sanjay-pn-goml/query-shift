@@ -4,6 +4,7 @@ import Nav from './components/Nav'
 import Landing from './pages/Landing'
 import Workbench from './pages/Workbench'
 import EnterpriseContext from './pages/EnterpriseContext'
+import AstDiffStudio from './pages/AstDiffStudio'
 
 export default function App() {
   return (
@@ -15,6 +16,7 @@ export default function App() {
             <Route path="/" element={<Landing />} />
             <Route path="/contracts" element={<EnterpriseContext />} />
             <Route path="/workbench" element={<Workbench />} />
+            <Route path="/ast-diff" element={<AstDiffStudio />} />
           </Routes>
         </main>
       </div>

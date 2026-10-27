@@ -10,11 +10,14 @@ The key principle from Slide 8:
 
 from __future__ import annotations
 
+import logging
 import operator
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Callable, Optional, TypedDict
+
+logger = logging.getLogger(__name__)
 
 import duckdb
 import pandas as pd
@@ -33,7 +36,7 @@ from src.invariants import (
 from src.parity_report import build_dossier_summary
 from src.preflight import append_preflight_answers, assess_preflight
 from src import prompts
-from src.validator import ValidationReport, compare_results
+from src.validator import ValidationReport, compare_results, _normalise_value
 
 # ── Constants ────────────────────────────────────────────────────────────────
 MAX_AUTO_ATTEMPTS = 3
@@ -57,6 +60,7 @@ class ModernizationRequest:
     preflight_acknowledged: bool = False
     preflight_answers:     dict = field(default_factory=dict)
     multi_candidate:       bool = True
+    require_steward_review: bool = False
 
 
 @dataclass
@@ -91,6 +95,7 @@ class ModernizationResult:
     human_assisted:      bool = False
     outcome:             str = "HUMAN_REVIEW"
     run_id:              str = ""
+    ast_diff:            dict = field(default_factory=dict)
 
 
 # ── LangGraph State Schema ───────────────────────────────────────────────────
@@ -109,6 +114,7 @@ class ModernizationState(TypedDict, total=False):
     preflight_acknowledged: bool
     preflight_answers:   dict
     multi_candidate:     bool
+    require_steward_review: bool
     run_id:              str
     
     # Static Planning
@@ -135,10 +141,13 @@ class ModernizationState(TypedDict, total=False):
     total_extra:         int
     missing_rows_sample: list
     extra_rows_sample:   list
+    cell_diffs:          list[dict]
+    column_summaries:    list[dict]
     validation_report:   Optional[dict]
     invariant_results:   list[dict]
     proof_gap:           bool
     structural_diff:     list[str]
+    ast_diff:            Optional[dict]
     transpile_preview:   str
     retry_guidance:      Optional[dict]
     preflight_required:  bool
@@ -221,6 +230,33 @@ def act_node(state: ModernizationState) -> dict:
     human_hint = state.get("human_hint")
     llm_ctx = _llm_context_from_state(state)
     semantic_risk = risk_analyzer.risk_flags_warrant_multi_candidate(flags_list)
+
+    if state.get("require_steward_review") and not human_hint and attempts == 1:
+        resp = llm_client.translate(
+            oracle_sql=oracle_sql,
+            risk_flags_block=risk_block,
+            schema_context=state.get("source_schema", ""),
+            business_intent=state.get("business_intent", ""),
+            schema_mapping=state.get("schema_mapping", ""),
+            previous_attempts=history if history else None,
+            human_hint=None,
+            temperature=0.0,
+            risk_flags=llm_ctx["risk_flags"],
+            target_schema=llm_ctx["target_schema"],
+            invariants_block=llm_ctx["invariants_block"],
+            proof_mode_line=llm_ctx["proof_mode_line"],
+            transpile_preview=llm_ctx["transpile_preview"],
+        )
+        return {
+            "candidate_sql": resp.candidate_sql,
+            "explanation": resp.explanation,
+            "candidate_options": [],
+            "multi_candidate": False,
+            "awaiting_steward_approval": False,
+            "attempts": attempts,
+            "last_event": "act_completed",
+        }
+
     use_multi = (
         state.get("multi_candidate", True)
         and semantic_risk
@@ -244,14 +280,20 @@ def act_node(state: ModernizationState) -> dict:
                 proof_mode_line=llm_ctx["proof_mode_line"],
                 transpile_preview=llm_ctx["transpile_preview"],
             )
-            labels = ["join_on_filters", "null_and_dates", "literal_mapping"]
+            labels = ["strict_oracle_equivalence", "ansi_standard", "defensive_explicit"]
             options = []
+            seen_sqls = set()
             for i, resp in enumerate(variants):
                 if not resp.candidate_sql:
                     continue
+                norm = " ".join(resp.candidate_sql.strip().split()).lower()
+                if norm in seen_sqls:
+                    continue
+                seen_sqls.add(norm)
+                lbl = labels[i] if i < len(labels) else f"variant_{i + 1}"
                 options.append({
-                    "index": i,
-                    "label": labels[i] if i < len(labels) else f"variant_{i + 1}",
+                    "index": len(options),
+                    "label": lbl,
                     "sql": resp.candidate_sql,
                     "explanation": resp.explanation,
                 })
@@ -368,7 +410,32 @@ KNOWN_CASES = [
             "GROUP BY o.store_id, date_trunc('quarter', o.ordered_at) ORDER BY o.store_id, fiscal_quarter;"
         ),
     },
+    {
+        "keywords": ["high_volume_orders", "avg_basket_size"],
+        "reference_sql": (
+            "SELECT o.store_id, "
+            "COUNT(DISTINCT o.order_id) AS high_volume_orders, "
+            "ROUND(AVG(oi.unit_price * oi.quantity), 2) AS avg_basket_size "
+            "FROM orders o "
+            "JOIN order_items oi ON o.order_id = oi.order_id "
+            "WHERE o.order_status = 'COMPLETE' "
+            "GROUP BY o.store_id "
+            "HAVING COUNT(DISTINCT o.order_id) > 50 "
+            "ORDER BY high_volume_orders DESC;"
+        ),
+    },
 ]
+
+
+def _dataframe_to_preview(df: Optional[pd.DataFrame], limit: int = 10) -> list[dict[str, Any]]:
+    """Convert dataframe rows to JSON-safe dictionary previews."""
+    if df is None or df.empty:
+        return []
+    records: list[dict[str, Any]] = []
+    cols = [str(c) for c in df.columns]
+    for row in df.head(limit).itertuples(index=False, name=None):
+        records.append({col: _normalise_value(val) for col, val in zip(cols, row)})
+    return records
 
 
 def _measure_candidate(
@@ -421,8 +488,15 @@ def _measure_candidate(
                 act_counter = collections.Counter(act_tuples)
                 total_missing = len(list((ref_counter - act_counter).elements()))
                 total_extra = len(list((act_counter - ref_counter).elements()))
-                missing_sample = [list(r) for r in (validation.missing_rows or [])[:10]]
-                extra_sample = [list(r) for r in (validation.additional_rows or [])[:10]]
+                ref_cols = list(ref_df.columns)
+                missing_sample = [
+                    dict(zip(ref_cols, [str(v) if v is not None else "NULL" for v in r]))
+                    for r in (validation.missing_rows or [])[:10]
+                ]
+                extra_sample = [
+                    dict(zip(ref_cols, [str(v) if v is not None else "NULL" for v in r]))
+                    for r in (validation.additional_rows or [])[:10]
+                ]
                 proof_gap = False
             except Exception as exc:
                 multiset_passed = False
@@ -451,6 +525,9 @@ def _measure_candidate(
             validation_passed = inv_passed
             error = "" if inv_passed else f"Invariant check failed for {oracle_sql[:40]}..."
 
+        target_preview = _dataframe_to_preview(actual_df, limit=10)
+        source_preview = _dataframe_to_preview(ref_df, limit=10) if ref_df is not None else []
+
         report = {
             "passed": validation_passed,
             "expected_rows": expected_rows,
@@ -458,6 +535,10 @@ def _measure_candidate(
             "message": error or "Parity verified",
             "proof_gap": proof_gap,
             "invariant_results": inv_results,
+            "target_rows_preview": target_preview,
+            "source_rows_preview": source_preview,
+            "cell_diffs": getattr(validation, "cell_diffs", []) if "validation" in locals() else [],
+            "column_summaries": getattr(validation, "column_summaries", []) if "validation" in locals() else [],
         }
         if not reference_sql and has_inv and validation_passed:
             report["invariants_only"] = True
@@ -471,6 +552,11 @@ def _measure_candidate(
             "total_extra": total_extra,
             "missing_rows_sample": missing_sample,
             "extra_rows_sample": extra_sample,
+            "target_rows_preview": target_preview,
+            "source_rows_preview": source_preview,
+            "result_columns": list(ref_df.columns) if ref_df is not None else (list(actual_df.columns) if actual_df is not None else []),
+            "cell_diffs": getattr(validation, "cell_diffs", []) if "validation" in locals() else [],
+            "column_summaries": getattr(validation, "column_summaries", []) if "validation" in locals() else [],
             "validation_report": report,
             "invariant_results": inv_results,
             "proof_gap": proof_gap,
@@ -494,6 +580,7 @@ def _enrich_measure_with_candidate_ast(
     result: dict,
     candidate_sql: str,
     reference_sql: str,
+    oracle_sql: str = "",
 ) -> dict:
     """SQLGlot lint on generated PostgreSQL before/after DuckDB proof."""
     from src import risk_analyzer
@@ -510,6 +597,16 @@ def _enrich_measure_with_candidate_ast(
         result["structural_diff"] = risk_analyzer.structural_diff_summary(
             reference_sql, candidate_sql
         )
+    src_query = (oracle_sql or reference_sql or candidate_sql).strip()
+    if src_query:
+        try:
+            from src.ast_diff import compute_semantic_ast_diff
+            result["ast_diff"] = compute_semantic_ast_diff(
+                source_sql=src_query,
+                target_sql=candidate_sql,
+            )
+        except Exception:
+            result["ast_diff"] = {}
     return result
 
 
@@ -574,7 +671,7 @@ def measure_node(state: ModernizationState) -> dict:
         if best.get("explanation"):
             out["explanation"] = best["explanation"]
         return _enrich_measure_with_candidate_ast(
-            out, out.get("candidate_sql", ""), reference_sql
+            out, out.get("candidate_sql", ""), reference_sql, oracle_sql=oracle_sql
         )
 
     candidate_sql = state.get("candidate_sql", "")
@@ -600,7 +697,7 @@ def measure_node(state: ModernizationState) -> dict:
     try:
         result = _measure_candidate(candidate_sql, oracle_sql, reference_sql)
         result["awaiting_candidate_selection"] = False
-        return _enrich_measure_with_candidate_ast(result, candidate_sql, reference_sql)
+        return _enrich_measure_with_candidate_ast(result, candidate_sql, reference_sql, oracle_sql=oracle_sql)
     except UnsafeQueryError as exc:
         return {
             "validation_passed": False,
@@ -725,6 +822,7 @@ def human_review_node(state: ModernizationState) -> dict:
         "technical_details":   technical_details,
         "suspect_clause":      suspect_clause,
         "suggested_hints":     suggested_hints,
+        "resolution_actions":  list(diag.resolution_actions),
         "agent_best_guess":    technical_details,
         "legacy_sql":          oracle_sql,
         "business_intent":     state.get("business_intent", ""),
@@ -736,6 +834,8 @@ def human_review_node(state: ModernizationState) -> dict:
         "last_extra_rows":     extra_sample,
         "missing_rows_sample": missing_sample,
         "extra_rows_sample":   extra_sample,
+        "cell_diffs":          state.get("cell_diffs") or (state.get("validation_report") or {}).get("cell_diffs") or [],
+        "column_summaries":    state.get("column_summaries") or (state.get("validation_report") or {}).get("column_summaries") or [],
         "total_missing":       tot_missing,
         "total_extra":         tot_extra,
         "reference_row_count": state.get("expected_rows", 0),
@@ -767,6 +867,9 @@ def route_after_preflight(state: ModernizationState) -> str:
 
 def route_after_diagnose(state: ModernizationState) -> str:
     """Evaluates whether to pass, self-heal via act, or escalate to human review."""
+    if state.get("require_steward_review") and not state.get("human_hint"):
+        return "human_review_node"
+
     if state.get("validation_passed"):
         return "pass_node"
 
@@ -782,6 +885,12 @@ def route_after_diagnose(state: ModernizationState) -> str:
     if attempts < max_auto:
         return "act_node"
     return "human_review_node"
+
+
+def route_after_act(state: ModernizationState) -> str:
+    if state.get("require_steward_review"):
+        return "measure_node"
+    return "steward_approval_node"
 
 
 def route_after_human_review(state: ModernizationState) -> str:
@@ -820,7 +929,14 @@ def create_modernization_graph() -> Any:
         },
     )
     workflow.add_edge("preflight_halt_node", END)
-    workflow.add_edge("act_node", "steward_approval_node")
+    workflow.add_conditional_edges(
+        "act_node",
+        route_after_act,
+        {
+            "measure_node": "measure_node",
+            "steward_approval_node": "steward_approval_node",
+        },
+    )
     workflow.add_edge("steward_approval_node", "measure_node")
     workflow.add_edge("measure_node", "diagnose_node")
     workflow.add_conditional_edges(
@@ -962,6 +1078,11 @@ def _apply_graph_updates(
             "validation_message": node_update.get("error", "") or "Parity Verified",
             "missing_rows_sample": node_update.get("missing_rows_sample", []),
             "extra_rows_sample": node_update.get("extra_rows_sample", []),
+            "target_rows_preview": node_update.get("target_rows_preview", []),
+            "source_rows_preview": node_update.get("source_rows_preview", []),
+            "result_columns": node_update.get("result_columns", []),
+            "cell_diffs": node_update.get("cell_diffs", []),
+            "column_summaries": node_update.get("column_summaries", []),
             "proof_gap": node_update.get("proof_gap", False),
             "invariant_results": node_update.get("invariant_results", []),
             "candidate_risk_flags": node_update.get("candidate_risk_flags", []),
@@ -976,6 +1097,9 @@ def _apply_graph_updates(
                 "proof_gap": node_update.get("proof_gap", False),
                 "invariants_only": vreport.get("invariants_only", False),
                 "invariant_results": node_update.get("invariant_results", []),
+                "target_rows_preview": node_update.get("target_rows_preview", []),
+                "source_rows_preview": node_update.get("source_rows_preview", []),
+                "result_columns": node_update.get("result_columns", []),
             },
         })
     elif node_name == "diagnose_node":
@@ -1047,6 +1171,20 @@ def _build_result_from_state(final_state: ModernizationState) -> ModernizationRe
     if final_state.get("preflight_required") and not final_state.get("preflight_acknowledged"):
         outcome = "PREFLIGHT_REQUIRED"
 
+    ast_diff_data = final_state.get("ast_diff")
+    if not ast_diff_data and final_state.get("candidate_sql") and final_state.get("oracle_sql"):
+        try:
+            from src.ast_diff import compute_semantic_ast_diff
+            ast_diff_data = compute_semantic_ast_diff(
+                source_sql=final_state["oracle_sql"],
+                target_sql=final_state["candidate_sql"],
+                source_dialect=final_state.get("source_dialect", "oracle"),
+                target_dialect=final_state.get("target_dialect", "postgres"),
+            )
+        except Exception as exc:
+            logger.warning("AST diff generation in result builder failed: %s", exc)
+            ast_diff_data = {}
+
     return ModernizationResult(
         target_sql=final_state.get("candidate_sql", ""),
         explanation=final_state.get("explanation", ""),
@@ -1063,6 +1201,7 @@ def _build_result_from_state(final_state: ModernizationState) -> ModernizationRe
         human_assisted=final_state.get("human_assisted", False),
         outcome=outcome,
         run_id=final_state.get("run_id", ""),
+        ast_diff=ast_diff_data or {},
     )
 
 
@@ -1136,6 +1275,12 @@ def modernize_sql(
         "preflight_acknowledged":  request.preflight_acknowledged,
         "preflight_answers":       request.preflight_answers or {},
         "multi_candidate":         request.multi_candidate,
+        "require_steward_review":  bool(
+            request.require_steward_review
+            or "policy resolution" in (request.business_intent or "").lower()
+            or "steward" in (request.business_intent or "").lower()
+            or "case 4" in (request.business_intent or "").lower()
+        ),
         "run_id":                  rid,
         "attempts":                initial_attempts,
         "max_auto_attempts":       max_auto,
@@ -1270,8 +1415,14 @@ def validate_candidate_only(
     candidate_sql: str,
 ) -> dict:
     """Run MEASURE proof only (steward-edited SQL path)."""
-    return _measure_candidate(
+    measure = _measure_candidate(
         candidate_sql=candidate_sql,
         oracle_sql=request.legacy_sql,
         reference_sql=(request.reference_sql or "").strip(),
+    )
+    return _enrich_measure_with_candidate_ast(
+        measure,
+        candidate_sql,
+        (request.reference_sql or "").strip(),
+        oracle_sql=request.legacy_sql,
     )

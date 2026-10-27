@@ -10,6 +10,9 @@ const HEADINGS = [
 ]
 
 const STRATEGY_LABELS = {
+  strict_oracle_equivalence: 'Strict Oracle Equivalence',
+  ansi_standard: 'Standard ANSI PostgreSQL',
+  defensive_explicit: 'Defensive Explicit SQL',
   join_on_filters: 'Join & filters',
   null_and_dates: 'NULL & dates',
   literal_mapping: 'Schema & literals',

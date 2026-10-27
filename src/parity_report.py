@@ -67,7 +67,7 @@ def build_parity_report_markdown(data: dict[str, Any]) -> str:
         "",
     ]
 
-    # Verdict table (Datafold-style high-level summary)
+    # Verdict table (Executive-level summary)
     verdict = "PASS" if passed else ("PROOF GAP" if proof_gap else "NEEDS REVIEW" if data.get("needs_human_review") else "FAIL")
     lines.append("## Executive summary")
     lines.append("")

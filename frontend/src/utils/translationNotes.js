@@ -1,4 +1,7 @@
 const VARIANT_LABELS = {
+  strict_oracle_equivalence: 'Strict Oracle Equivalence (NULLIF & Joins)',
+  ansi_standard: 'Standard ANSI PostgreSQL (COALESCE)',
+  defensive_explicit: 'Defensive Explicit SQL (CASE WHEN)',
   join_on_filters: 'Join & filter placement',
   null_and_dates: 'NULL, empty string & dates',
   literal_mapping: 'Schema & function mapping',

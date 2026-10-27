@@ -35,6 +35,9 @@ function UnifiedNavBar({ location, showCta = true }) {
             <Link to="/workbench" style={lightLinkStyle(location, '/workbench')}>
               Workbench
             </Link>
+            <Link to="/ast-diff" style={lightLinkStyle(location, '/ast-diff')}>
+              AST Diff
+            </Link>
           </nav>
         </div>
         {showCta && !onWorkbench && (
@@ -89,6 +92,9 @@ function LandingNav({ location }) {
             <Link to="/workbench" style={darkLinkStyle(location, '/workbench')}>
               Workbench
             </Link>
+            <Link to="/ast-diff" style={darkLinkStyle(location, '/ast-diff')}>
+              AST Diff
+            </Link>
           </nav>
         </div>
         <div className="landing-nav-pane landing-nav-pane--light">
@@ -113,6 +119,9 @@ function LandingNav({ location }) {
               </Link>
               <Link to="/workbench" style={lightLinkStyle(location, '/workbench')}>
                 Workbench
+              </Link>
+              <Link to="/ast-diff" style={lightLinkStyle(location, '/ast-diff')}>
+                AST Diff
               </Link>
             </nav>
           </div>

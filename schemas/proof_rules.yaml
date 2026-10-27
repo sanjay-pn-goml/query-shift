@@ -47,6 +47,22 @@ rules:
     column: status_group
     equals: 4
   sql_check_display: distinct_count
+- id: store_volume_conservation
+  title: Store Performance Aggregation Invariant
+  category: Aggregation Semantics
+  severity: HIGH
+  description: High-volume store filtering must identify qualifying stores with order count > 50.
+  enabled: true
+  trigger_keywords:
+  - high_volume_orders
+  - avg_basket_size
+  checks:
+  - type: min_rows
+    min: 1
+  - type: column_min
+    column: high_volume_orders
+    min: 50
+  sql_check_display: min_rows; column_min
 - id: quarter_end_boundary
   title: Quarter-End Midnight Boundary Rule
   category: Date & Time Semantics

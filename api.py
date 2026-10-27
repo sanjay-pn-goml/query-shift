@@ -134,6 +134,37 @@ CASES = {
         ),
         "risk_hint": "<= TO_DATE('2021-06-30') truncates at midnight → $66.68 revenue drift",
     },
+    "case4": {
+        "id": "case4",
+        "title": "Case 4 — Churn Risk Customer Retention (Steward Policy Escalation)",
+        "oracle_sql": textwrap.dedent("""\
+            SELECT c.CUSTOMER_ID,
+                   c.FULL_NAME,
+                   COUNT(o.ORDER_ID) AS total_orders
+            FROM   CUSTOMERS c, ORDERS o
+            WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
+              AND  o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
+            GROUP BY c.CUSTOMER_ID, c.FULL_NAME
+            ORDER BY c.CUSTOMER_ID
+        """).strip(),
+        "reference_sql": textwrap.dedent("""\
+            SELECT c.customer_id,
+                   c.full_name,
+                   COUNT(o.order_id) AS total_orders
+            FROM   customers c
+            LEFT JOIN orders o
+              ON   c.customer_id = o.customer_id
+             AND   o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00'
+            GROUP BY c.customer_id, c.full_name
+            ORDER BY c.customer_id;
+        """).strip(),
+        "business_intent": (
+            "Audit customer activity and count orders placed on or after 2021-06-01. "
+            "When outer join filter displacement risks silent customer drops, "
+            "escalate to DBA steward for policy resolution."
+        ),
+        "risk_hint": "Oracle (+) outer join in WHERE drops 13 dormant customers → Escalate to Steward Decision Gate",
+    },
 }
 
 app = FastAPI(title="QueryShift API", version="1.0.0")
@@ -156,6 +187,7 @@ class ModernizePayload(BaseModel):
     preflight_acknowledged: bool = False
     preflight_answers: dict = {}
     multi_candidate: bool = True
+    require_steward_review: bool = False
 
 
 class AttemptHistoryPayload(BaseModel):
@@ -391,6 +423,7 @@ def _finished_payload(result: ModernizationResult) -> dict:
         "summary": result.validation_summary,
         "human_assisted": result.human_assisted,
         "dossier": result.dossier or None,
+        "ast_diff": getattr(result, "ast_diff", None) or {},
     }
 
 
@@ -516,6 +549,7 @@ async def modernize_endpoint(payload: ModernizePayload):
         preflight_acknowledged=payload.preflight_acknowledged,
         preflight_answers=payload.preflight_answers or {},
         multi_candidate=payload.multi_candidate,
+        require_steward_review=payload.require_steward_review,
     )
 
     return StreamingResponse(
@@ -703,4 +737,70 @@ async def validate_endpoint(payload: ValidatePayload):
         "total_extra": measure.get("total_extra", 0),
         "proof_gap": measure.get("proof_gap", False),
         "invariant_results": measure.get("invariant_results", []),
+        "target_rows_preview": measure.get("target_rows_preview") or (measure.get("validation_report") or {}).get("target_rows_preview") or [],
+        "source_rows_preview": measure.get("source_rows_preview") or (measure.get("validation_report") or {}).get("source_rows_preview") or [],
+        "result_columns": measure.get("result_columns") or [],
+        "missing_rows_sample": measure.get("missing_rows_sample") or [],
+        "extra_rows_sample": measure.get("extra_rows_sample") or [],
+        "cell_diffs": measure.get("cell_diffs") or (measure.get("validation_report") or {}).get("cell_diffs") or [],
+        "column_summaries": measure.get("column_summaries") or (measure.get("validation_report") or {}).get("column_summaries") or [],
+        "ast_diff": measure.get("ast_diff") or {},
     }
+
+
+class AstDiffPayload(BaseModel):
+    source_sql: str
+    target_sql: str
+    source_dialect: Optional[str] = "oracle"
+    target_dialect: Optional[str] = "postgres"
+
+
+@app.post("/modernize/ast-diff")
+async def ast_diff_endpoint(payload: AstDiffPayload):
+    from src.ast_diff import compute_semantic_ast_diff
+    return compute_semantic_ast_diff(
+        source_sql=payload.source_sql,
+        target_sql=payload.target_sql,
+        source_dialect=payload.source_dialect or "oracle",
+        target_dialect=payload.target_dialect or "postgres",
+    )
+
+
+class DetectIntentPayload(BaseModel):
+    sql: str
+    dialect: Optional[str] = "oracle"
+
+
+@app.post("/modernize/detect-intent")
+async def detect_intent_endpoint(payload: DetectIntentPayload):
+    """Summarizes business goal and semantic preservation intent for any arbitrary SQL."""
+    sql = payload.sql.strip()
+    if not sql:
+        return {"intent": "Preserve exact relational semantics and mathematical parity."}
+
+    # Fast heuristic check first or LLM call
+    try:
+        from src.llm_client import prompt_llm
+        prompt = (
+            "You are a Senior Enterprise Database Architect. Summarize the core business goal and data preservation intent "
+            "of this Oracle query in 1-2 clear, professional sentences. Focus on what entities are being analyzed "
+            "and what data must not be lost (e.g. outer-joined records, null surcharges, date boundaries). "
+            "Output plain text only with no markdown or formatting.\n\n"
+            f"SQL:\n{sql}"
+        )
+        intent = prompt_llm(prompt)
+        intent = intent.strip().replace('"', '').replace('**', '')
+        if len(intent) > 320:
+            intent = intent[:317] + "..."
+        return {"intent": intent}
+    except Exception:
+        clean = sql.lower()
+        if "(+)" in clean or "left join" in clean:
+            intent = "Retrieve driving entity records including those with zero matching joined rows, preserving outer join completeness."
+        elif "trunc" in clean or "date" in clean:
+            intent = "Aggregate temporal metrics by calendar period, ensuring exact start and end date boundary preservation."
+        elif "nvl" in clean or "coalesce" in clean:
+            intent = "Group records by operational status, ensuring null and blank categories are mapped to standard defaults."
+        else:
+            intent = "Extract and transform relational records while guaranteeing deterministic data parity."
+        return {"intent": intent}

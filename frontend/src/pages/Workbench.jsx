@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import SqlEditor from '../components/SqlEditor'
 import TranslationNotes from '../components/TranslationNotes'
+import AstDiffInspector from '../components/AstDiffInspector'
+import HumanReviewDossier from '../components/HumanReviewDossier'
 import { formatTranslationNotes } from '../utils/translationNotes'
 import { parseTranslationExplanation } from '../components/TranslationNotes'
 
@@ -107,6 +109,29 @@ ORDER BY o.store_id, fiscal_quarter;`,
     business_intent: "Aggregate quarterly revenue by store up to end-of-Q2 2021. Must include ALL orders placed on June 30 (including 23:59:59). Revenue invariant: total must match reference sum to within $0.01.",
     risk_hint: "<= TO_DATE('2021-06-30') truncates at midnight -> $66.68 revenue drift."
   },
+  {
+    id: 'case4',
+    title: 'Case 4 — Churn Risk Customer Retention (Steward Policy Escalation)',
+    oracle_sql: `SELECT c.CUSTOMER_ID,
+       c.FULL_NAME,
+       COUNT(o.ORDER_ID) AS total_orders
+FROM   CUSTOMERS c, ORDERS o
+WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
+  AND  o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
+GROUP BY c.CUSTOMER_ID, c.FULL_NAME
+ORDER BY c.CUSTOMER_ID;`,
+    reference_sql: `SELECT c.customer_id,
+       c.full_name,
+       COUNT(o.order_id) AS total_orders
+FROM   customers c
+LEFT JOIN orders o
+  ON   c.customer_id = o.customer_id
+ AND   o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00'
+GROUP BY c.customer_id, c.full_name
+ORDER BY c.customer_id;`,
+    business_intent: "Audit customer activity and count orders placed on or after 2021-06-01. When outer join filter displacement risks silent customer drops, escalate to DBA steward for policy resolution.",
+    risk_hint: "Oracle (+) outer join in WHERE drops 13 dormant customers -> Escalate to Steward Decision Gate"
+  },
 ]
 
 export default function Workbench() {
@@ -129,10 +154,22 @@ export default function Workbench() {
 
   // Evidence state
   const [activeEvidenceTab, setActiveEvidenceTab] = useState('proof') // 'proof' | 'risks' | 'dossier'
+  const [astDiff, setAstDiff] = useState(null)
+  const [isRefreshingAstDiff, setIsRefreshingAstDiff] = useState(false)
+  const [isEditingIntent, setIsEditingIntent] = useState(false)
+  const [isDetectingIntent, setIsDetectingIntent] = useState(false)
+  const [isPreseededIntent, setIsPreseededIntent] = useState(true)
   const [riskFlags, setRiskFlags] = useState([])
   const [candidateSql, setCandidateSql] = useState('')
   const [candidateExplanation, setCandidateExplanation] = useState('')
   const [validationResult, setValidationResult] = useState(null)
+  const [cellDiffs, setCellDiffs] = useState([])
+  const [columnSummaries, setColumnSummaries] = useState([])
+  const [resultColumns, setResultColumns] = useState([])
+  const [extraRowsSample, setExtraRowsSample] = useState([])
+  const [targetRowsPreview, setTargetRowsPreview] = useState([])
+  const [sourceRowsPreview, setSourceRowsPreview] = useState([])
+  const [previewTab, setPreviewTab] = useState('target')
   const [decision, setDecision] = useState(null)
   const [validationSummary, setValidationSummary] = useState('')
   const [dossier, setDossier] = useState(null)
@@ -151,6 +188,7 @@ export default function Workbench() {
   const [approvalAttempt, setApprovalAttempt] = useState(1)
   const [approvalRiskHighlights, setApprovalRiskHighlights] = useState([])
   const [approvalOptions, setApprovalOptions] = useState([])
+  const [selectedApprovalOptionIndex, setSelectedApprovalOptionIndex] = useState(0)
   const [candidateMeasurements, setCandidateMeasurements] = useState([])
   const [multiCandidateMode, setMultiCandidateMode] = useState(true)
 
@@ -179,6 +217,29 @@ export default function Workbench() {
       .catch(() => {})
   }, [])
 
+  const handleAutoDetectIntent = async () => {
+    if (!oracleSql.trim() || isDetectingIntent) return
+    setIsDetectingIntent(true)
+    try {
+      const res = await fetch('/api/modernize/detect-intent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql: oracleSql, dialect: 'oracle' }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        if (data.intent) {
+          setBusinessIntent(data.intent)
+          setIsPreseededIntent(false)
+        }
+      }
+    } catch (err) {
+      console.error('Failed to auto-detect intent', err)
+    } finally {
+      setIsDetectingIntent(false)
+    }
+  }
+
   const handleSelectCase = (e) => {
     const caseId = e.target.value
     setSelectedCaseId(caseId)
@@ -187,6 +248,8 @@ export default function Workbench() {
       setOracleSql(found.oracle_sql)
       setReferenceSql(found.reference_sql)
       setBusinessIntent(found.business_intent)
+      setIsPreseededIntent(caseId !== 'custom')
+      setIsEditingIntent(false)
       setRiskHint(found.risk_hint)
       resetState()
     }
@@ -199,11 +262,15 @@ export default function Workbench() {
       setSelectedCaseId(matched.id)
       setReferenceSql(matched.reference_sql)
       setBusinessIntent(matched.business_intent)
+      setIsPreseededIntent(true)
+      setIsEditingIntent(false)
       setRiskHint(matched.risk_hint)
     } else if (selectedCaseId !== 'custom') {
       setSelectedCaseId('custom')
       setReferenceSql('')
       setBusinessIntent('Modernize and execute custom Oracle SQL in the DuckDB sandbox (2,467 records).')
+      setIsPreseededIntent(false)
+      setIsEditingIntent(false)
       setRiskHint('Custom Mode: SQLGlot + dialect scan, then LLM translate; proof in DuckDB.')
     }
   }
@@ -261,6 +328,13 @@ export default function Workbench() {
     setCandidateSql('')
     setCandidateExplanation('')
     setValidationResult(null)
+    setCellDiffs([])
+    setColumnSummaries([])
+    setResultColumns([])
+    setExtraRowsSample([])
+    setTargetRowsPreview([])
+    setSourceRowsPreview([])
+    setPreviewTab('target')
     setDecision(null)
     setValidationSummary('')
     setDossier(null)
@@ -280,6 +354,7 @@ export default function Workbench() {
     setCandidateMeasurements([])
     setTargetViewMode('candidate')
     setActiveEvidenceTab('proof')
+    setAstDiff(null)
     setCurrentStep('idle')
   }
 
@@ -333,6 +408,7 @@ export default function Workbench() {
           preflight_acknowledged: preflightAck,
           preflight_answers: answers,
           multi_candidate: multiCandidateMode,
+          require_steward_review: selectedCaseId === 'case4',
         }),
       })
       await consumeSseStream(response)
@@ -376,11 +452,13 @@ export default function Workbench() {
     await executeModernize(true, preflightAnswers)
   }
 
-  const runHumanGuidedRetry = async () => {
-    if (isRunning || !humanHint.trim()) return
+  const runHumanGuidedRetry = async (overrideHint = null) => {
+    const hintToUse = (typeof overrideHint === 'string' ? overrideHint : humanHint).trim()
+    if (isRunning || !hintToUse) return
     setIsRunning(true)
+    setHumanHint(hintToUse)
 
-    appendLog('HUMAN', `Human reviewer injected guidance: "${humanHint}"`, 'warn')
+    appendLog('HUMAN', `Human reviewer injected guidance: "${hintToUse}"`, 'warn')
     appendLog('LLM', `Guided retry translate (attempt ${attemptCount + 1})…`, 'info')
     setCurrentStep('act')
 
@@ -389,12 +467,12 @@ export default function Workbench() {
         ? `/api/modernize/${runId}/steer`
         : '/api/modernize/retry'
       const body = runId
-        ? { human_hint: humanHint }
+        ? { human_hint: hintToUse }
         : {
             oracle_sql: oracleSql,
             reference_sql: referenceSql,
             business_intent: businessIntent,
-            human_hint: humanHint,
+            human_hint: hintToUse,
             history_count: attemptCount || 3,
             attempt_history: attemptHistory,
           }
@@ -441,6 +519,15 @@ export default function Workbench() {
         proof_gap: data.proof_gap,
         invariant_results: data.invariant_results,
       })
+      if (data.target_rows_preview?.length) setTargetRowsPreview(data.target_rows_preview)
+      if (data.source_rows_preview?.length) setSourceRowsPreview(data.source_rows_preview)
+      if (data.cell_diffs?.length) setCellDiffs(data.cell_diffs)
+      if (data.column_summaries?.length) setColumnSummaries(data.column_summaries)
+      if (data.result_columns?.length) setResultColumns(data.result_columns)
+      if (data.extra_rows_sample?.length) setExtraRowsSample(data.extra_rows_sample)
+      if (data.ast_diff) {
+        setAstDiff(data.ast_diff)
+      }
       if (data.passed) {
         setCurrentStep('done')
         setDecision({ passed: true, attempts: attemptCount || 1, outcome: data.outcome })
@@ -456,6 +543,28 @@ export default function Workbench() {
     }
   }
 
+  const handleRefreshAstDiff = async (srcSql, tgtSql) => {
+    const src = (srcSql ?? oracleSql)?.trim()
+    const tgt = (tgtSql ?? editedCandidateSql ?? candidateSql)?.trim()
+    if (!src || !tgt) return
+    setIsRefreshingAstDiff(true)
+    try {
+      const res = await fetch('/api/modernize/ast-diff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_sql: src, target_sql: tgt }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        setAstDiff(data)
+      }
+    } catch (err) {
+      console.error('Failed to compute AST diff', err)
+    } finally {
+      setIsRefreshingAstDiff(false)
+    }
+  }
+
   const openApprovalFromPayload = (payload) => {
     if (payload.run_id) setRunId(payload.run_id)
     const sql = payload.candidate_sql || ''
@@ -464,6 +573,7 @@ export default function Workbench() {
     setApprovalAttempt(payload.attempt_number ?? payload.attempt ?? attemptCount ?? 1)
     setApprovalRiskHighlights(payload.risk_flags || [])
     setApprovalOptions(payload.candidate_options || [])
+    setSelectedApprovalOptionIndex(0)
     setCandidateSql(sql)
     setEditedCandidateSql(sql)
     if (payload.explanation) setCandidateExplanation(payload.explanation)
@@ -634,8 +744,21 @@ export default function Workbench() {
           message: payload.validation_message || payload.error,
           proof_gap: payload.proof_gap,
           invariant_results: payload.invariant_results,
+          missing_rows_sample: payload.missing_rows_sample || [],
+          extra_rows_sample: payload.extra_rows_sample || [],
         }
         setValidationResult(validation)
+        if (payload.cell_diffs?.length) setCellDiffs(payload.cell_diffs)
+        if (payload.column_summaries?.length) setColumnSummaries(payload.column_summaries)
+        if (payload.result_columns?.length) setResultColumns(payload.result_columns)
+        if (payload.extra_rows_sample?.length) setExtraRowsSample(payload.extra_rows_sample)
+        const tgtPreview = payload.target_rows_preview || validation.target_rows_preview
+        if (tgtPreview?.length) setTargetRowsPreview(tgtPreview)
+        const srcPreview = payload.source_rows_preview || validation.source_rows_preview
+        if (srcPreview?.length) setSourceRowsPreview(srcPreview)
+        if (payload.ast_diff) {
+          setAstDiff(payload.ast_diff)
+        }
         if (payload.candidate_risk_flags?.length) {
           setRiskFlags((prev) => {
             const merged = [...prev]
@@ -740,6 +863,9 @@ export default function Workbench() {
         if (payload.dossier) {
           setDossier(payload.dossier)
           if (!payload.passed) setActiveEvidenceTab('dossier')
+        }
+        if (payload.ast_diff) {
+          setAstDiff(payload.ast_diff)
         }
         if (payload.passed) {
           const label = payload.outcome === 'PASS_STEWARD_ASSISTED'
@@ -874,6 +1000,47 @@ export default function Workbench() {
             ↓ Parity report
           </button>
 
+          <Link
+            to="/ast-diff"
+            state={{
+              source_sql: oracleSql,
+              target_sql: candidateSql || editedCandidateSql || referenceSql,
+              case_id: selectedCaseId,
+              case_title: selectedCaseTitle(),
+              ast_diff: astDiff
+            }}
+            className="btn"
+            style={{
+              padding: '7px 14px',
+              fontSize: '12px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              background: 'var(--surface-2)',
+              border: '1px solid var(--hairline-2)',
+              borderRadius: '6px',
+              color: 'var(--fg)',
+              textDecoration: 'none',
+              fontWeight: 500
+            }}
+            title="Open full dedicated page for AST Semantic Diff & Compiler trees"
+          >
+            <span>AST Semantic Diff</span>
+            {astDiff?.summary?.total_changes != null && (
+              <span style={{
+                fontSize: '10px',
+                padding: '1px 6px',
+                borderRadius: '10px',
+                background: 'rgba(59, 130, 246, 0.15)',
+                color: '#3b82f6',
+                fontWeight: 600
+              }}>
+                {astDiff.summary.total_changes}
+              </span>
+            )}
+            <span style={{ color: 'var(--fg-muted)' }}>&rarr;</span>
+          </Link>
+
           <button 
             onClick={runModernization} 
             disabled={isRunning || !oracleSql.trim()}
@@ -920,9 +1087,110 @@ export default function Workbench() {
             panel="oracle"
           />
 
-          {/* Business Intent Description */}
-          <div style={{ marginTop: '8px', fontSize: '11.5px', color: 'var(--fg-soft)', background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', padding: '6px 10px', lineHeight: 1.4 }}>
-            <strong>Intent:</strong> {businessIntent}
+          {/* Business Intent Description & Editor */}
+          <div style={{
+            marginTop: '8px',
+            background: 'var(--bg-2)',
+            border: '1px solid var(--hairline)',
+            borderRadius: '6px',
+            padding: '8px 10px',
+            fontSize: '11.5px',
+          }}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '6px',
+              gap: '8px',
+              flexWrap: 'wrap'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span className="mono-label" style={{ fontSize: '10px', color: 'var(--fg)', letterSpacing: '0.04em' }}>
+                  BUSINESS INTENT
+                </span>
+                <span style={{
+                  fontSize: '9.5px',
+                  padding: '1px 6px',
+                  borderRadius: '4px',
+                  background: isPreseededIntent ? 'rgba(59, 130, 246, 0.1)' : 'rgba(168, 85, 247, 0.1)',
+                  color: isPreseededIntent ? '#3b82f6' : '#a855f7',
+                  border: `1px solid ${isPreseededIntent ? 'rgba(59, 130, 246, 0.25)' : 'rgba(168, 85, 247, 0.25)'}`,
+                  fontWeight: 600
+                }}>
+                  {isPreseededIntent ? 'Pre-seeded Domain Intent' : 'Custom Intent'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <button
+                  type="button"
+                  onClick={handleAutoDetectIntent}
+                  disabled={isDetectingIntent || isRunning || !oracleSql.trim()}
+                  className="btn-ghost"
+                  style={{
+                    padding: '2px 7px',
+                    fontSize: '10.5px',
+                    height: '22px',
+                    lineHeight: 1,
+                    color: 'var(--fg)',
+                    opacity: isDetectingIntent || !oracleSql.trim() ? 0.6 : 1
+                  }}
+                  title="Analyze query structure and auto-detect business goals & preservation requirements"
+                >
+                  {isDetectingIntent ? 'Detecting...' : 'Auto-Detect Intent'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsEditingIntent(!isEditingIntent)}
+                  className="btn-ghost"
+                  style={{
+                    padding: '2px 7px',
+                    fontSize: '10.5px',
+                    height: '22px',
+                    lineHeight: 1,
+                    color: isEditingIntent ? 'var(--ok)' : 'var(--fg-muted)',
+                    fontWeight: isEditingIntent ? 600 : 400
+                  }}
+                >
+                  {isEditingIntent ? 'Done' : 'Edit'}
+                </button>
+              </div>
+            </div>
+
+            {isEditingIntent ? (
+              <textarea
+                value={businessIntent}
+                onChange={(e) => {
+                  setBusinessIntent(e.target.value)
+                  setIsPreseededIntent(false)
+                }}
+                placeholder="Specify custom business semantics, filter rules, or data preservation requirements..."
+                rows={3}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  background: 'var(--surface)',
+                  color: 'var(--fg)',
+                  border: '1px solid var(--hairline-2)',
+                  borderRadius: '4px',
+                  padding: '6px 8px',
+                  fontSize: '11.5px',
+                  fontFamily: 'inherit',
+                  lineHeight: 1.45,
+                  resize: 'vertical',
+                  outline: 'none'
+                }}
+              />
+            ) : (
+              <div style={{ color: 'var(--fg-soft)', lineHeight: 1.45, wordBreak: 'break-word' }}>
+                {businessIntent || (
+                  <span style={{ color: 'var(--fg-muted)', fontStyle: 'italic' }}>
+                    No intent specified. Click Auto-Detect or Edit to define business preservation rules.
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1088,7 +1356,8 @@ export default function Workbench() {
           overflow: 'hidden', 
           display: 'flex', 
           flexDirection: 'column',
-          height: '310px'
+          height: '360px',
+          minHeight: '320px'
         }}>
           {/* Evidence Tab Bar */}
           <div style={{ 
@@ -1124,9 +1393,33 @@ export default function Workbench() {
               </button>
             </div>
 
-            <span className="mono" style={{ fontSize: '10.5px', color: 'var(--fg-muted)' }}>
-              EVIDENCE VERIFICATION
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <Link
+                to="/ast-diff"
+                state={{
+                  source_sql: oracleSql,
+                  target_sql: candidateSql || editedCandidateSql || referenceSql,
+                  case_id: selectedCaseId,
+                  case_title: selectedCaseTitle(),
+                  ast_diff: astDiff
+                }}
+                style={{
+                  fontSize: '11px',
+                  color: '#3b82f6',
+                  textDecoration: 'none',
+                  fontWeight: 500,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+                title="Inspect compiler AST tree on dedicated page"
+              >
+                <span>AST Diff Studio &rarr;</span>
+              </Link>
+              <span className="mono" style={{ fontSize: '10.5px', color: 'var(--fg-muted)' }}>
+                EVIDENCE VERIFICATION
+              </span>
+            </div>
           </div>
 
           {/* Evidence Body */}
@@ -1140,71 +1433,405 @@ export default function Workbench() {
                     {/* Row metric tiles */}
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', marginBottom: '10px' }}>
                       <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', padding: '6px 10px', borderRadius: '4px', textAlign: 'center' }}>
-                        <div className="mono-label" style={{ fontSize: '9.5px' }}>EXPECTED ROWS</div>
+                        <div className="mono-label" style={{ fontSize: '9.5px' }}>ORACLE (SOURCE)</div>
                         <div className="mono" style={{ fontSize: '15px', color: 'var(--fg)', marginTop: '2px' }}>
-                          {validationResult.expected_rows}
+                          {validationResult.expected_rows} rows
                         </div>
                       </div>
                       <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', padding: '6px 10px', borderRadius: '4px', textAlign: 'center' }}>
-                        <div className="mono-label" style={{ fontSize: '9.5px' }}>ACTUAL ROWS</div>
+                        <div className="mono-label" style={{ fontSize: '9.5px' }}>POSTGRES (TARGET)</div>
                         <div className="mono" style={{ fontSize: '15px', color: validationResult.passed ? 'var(--ok)' : 'var(--bad)', marginTop: '2px' }}>
-                          {validationResult.actual_rows}
+                          {validationResult.actual_rows} rows
                         </div>
                       </div>
                       <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', padding: '6px 10px', borderRadius: '4px', textAlign: 'center' }}>
-                        <div className="mono-label" style={{ fontSize: '9.5px' }}>ROW DRIFT</div>
+                        <div className="mono-label" style={{ fontSize: '9.5px' }}>SEMANTIC DRIFT</div>
                         <div className="mono" style={{ fontSize: '15px', color: (validationResult.total_missing + validationResult.total_extra) === 0 ? 'var(--ok)' : 'var(--bad)', marginTop: '2px' }}>
-                          {(validationResult.total_missing + validationResult.total_extra) === 0 ? '0 (MATCH)' : `-${validationResult.total_missing} / +${validationResult.total_extra}`}
+                          {(validationResult.total_missing + validationResult.total_extra) === 0 ? 'NONE' : `-${validationResult.total_missing} / +${validationResult.total_extra}`}
                         </div>
                       </div>
                     </div>
 
+                    {/* Pass banner */}
                     {validationResult.passed ? (
-                      <div style={{ 
-                        background: 'rgba(107, 210, 154, 0.08)', 
-                        border: '1px solid rgba(107, 210, 154, 0.25)', 
-                        borderRadius: '4px', 
+                      <div style={{
+                        background: 'rgba(107, 210, 154, 0.08)',
+                        border: '1px solid rgba(107, 210, 154, 0.25)',
+                        borderRadius: '4px',
                         padding: '10px 12px',
                         display: 'flex',
                         alignItems: 'center',
-                        gap: '10px'
+                        gap: '10px',
+                        marginBottom: '10px'
                       }}>
                         <div style={{ color: 'var(--ok)', fontSize: '16px' }}>✓</div>
                         <div style={{ fontSize: '12px', color: 'var(--fg)' }}>
-                          <strong>{validationResult.proof_gap ? 'Proof required:' : validationResult.invariants_only ? 'Proof rules passed:' : 'Reference parity passed:'}</strong> {validationResult.message || `All ${validationResult.expected_rows} rows match reference baseline with zero semantic drift.`}
+                          <strong>{validationResult.proof_gap ? 'Proof required:' : validationResult.invariants_only ? 'Proof rules passed:' : 'Deterministic parity proven:'}</strong> {validationResult.message || `All ${validationResult.expected_rows} rows match reference baseline with zero semantic drift.`}
                         </div>
                       </div>
                     ) : (
-                      <div>
-                        {validationResult.proof_gap && (
-                          <div style={{ background: 'rgba(255, 193, 7, 0.08)', border: '1px solid rgba(255, 193, 7, 0.3)', borderRadius: '4px', padding: '8px 10px', marginBottom: '8px', fontSize: '11.5px' }}>
-                            Add reference SQL in the target panel or define proof rules on Contracts to certify results.
-                          </div>
-                        )}
-                        {validationResult.invariant_results?.length > 0 && (
-                          <div style={{ marginBottom: '8px' }}>
-                            <div className="mono-label" style={{ fontSize: '9.5px', marginBottom: '4px' }}>PROOF RULE CHECKS</div>
-                            {validationResult.invariant_results.map((inv, idx) => (
-                              <div key={idx} className="mono" style={{ fontSize: '10.5px', color: inv.passed ? 'var(--ok)' : 'var(--bad)' }}>
-                                {inv.passed ? '✓' : '✗'} {inv.title}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        {validationResult.missing_rows_sample?.length > 0 && (
-                          <div style={{ marginBottom: '6px' }}>
-                            <div className="mono" style={{ fontSize: '10.5px', color: 'var(--bad)', marginBottom: '3px' }}>
-                              Missing Rows Sample ({validationResult.total_missing} total):
-                            </div>
-                            <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', padding: '6px 8px', fontSize: '10.5px', fontFamily: 'var(--font-mono)', maxHeight: '70px', overflowY: 'auto' }}>
-                              {validationResult.missing_rows_sample.map((r, i) => (
-                                <div key={i} style={{ color: 'var(--bad)' }}>- {JSON.stringify(r)}</div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
+                      <div style={{
+                        background: 'rgba(239, 68, 68, 0.07)',
+                        border: '1px solid rgba(239, 68, 68, 0.25)',
+                        borderRadius: '4px',
+                        padding: '8px 12px',
+                        fontSize: '11.5px',
+                        color: 'var(--bad)',
+                        marginBottom: '10px'
+                      }}>
+                        {validationResult.proof_gap
+                          ? 'Proof gap: add reference SQL or define proof rules on Contracts to certify.'
+                          : validationResult.message || 'Semantic drift detected — result sets do not match.'}
                       </div>
                     )}
+
+                    {/* Proof rule checks */}
+                    {validationResult.invariant_results?.length > 0 && (
+                      <div style={{ marginBottom: '10px' }}>
+                        <div className="mono-label" style={{ fontSize: '9.5px', marginBottom: '5px' }}>PROOF RULE CHECKS</div>
+                        {validationResult.invariant_results.map((inv, idx) => (
+                          <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', padding: '3px 0', borderBottom: '1px solid var(--hairline)' }}>
+                            <span style={{ color: inv.passed ? 'var(--ok)' : 'var(--bad)', fontWeight: 700, minWidth: '14px' }}>{inv.passed ? '✓' : '✗'}</span>
+                            <span style={{ color: 'var(--fg)' }}>{inv.title}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* QUERY EXECUTION DATA PREVIEW (DUAL: TARGET vs SOURCE) */}
+                    {(targetRowsPreview.length > 0 || sourceRowsPreview.length > 0) && (
+                      <div style={{ marginBottom: '12px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <div className="mono-label" style={{ fontSize: '9.5px' }}>
+                              EXECUTION OUTPUT PREVIEW
+                            </div>
+                            <span style={{ fontSize: '9px', padding: '1px 6px', borderRadius: '3px', background: 'var(--bg-2)', border: '1px solid var(--hairline)', color: 'var(--fg-muted)', fontFamily: 'var(--font-mono)' }}>
+                              {previewTab === 'target' ? `${targetRowsPreview.length} sample rows` : `${sourceRowsPreview.length} sample rows`}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '4px', background: 'var(--bg-2)', padding: '2px', borderRadius: '4px', border: '1px solid var(--hairline)' }}>
+                            <button
+                              type="button"
+                              onClick={() => setPreviewTab('target')}
+                              style={{
+                                background: previewTab === 'target' ? 'var(--bg)' : 'transparent',
+                                color: previewTab === 'target' ? 'var(--fg)' : 'var(--fg-muted)',
+                                border: previewTab === 'target' ? '1px solid var(--hairline)' : 'none',
+                                borderRadius: '3px',
+                                padding: '2px 8px',
+                                fontSize: '10px',
+                                cursor: 'pointer',
+                                fontWeight: previewTab === 'target' ? 600 : 400
+                              }}
+                            >
+                              PostgreSQL (Target)
+                            </button>
+                            {sourceRowsPreview.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewTab('source')}
+                                style={{
+                                  background: previewTab === 'source' ? 'var(--bg)' : 'transparent',
+                                  color: previewTab === 'source' ? 'var(--fg)' : 'var(--fg-muted)',
+                                  border: previewTab === 'source' ? '1px solid var(--hairline)' : 'none',
+                                  borderRadius: '3px',
+                                  padding: '2px 8px',
+                                  fontSize: '10px',
+                                  cursor: 'pointer',
+                                  fontWeight: previewTab === 'source' ? 600 : 400
+                                }}
+                              >
+                                Oracle (Ground Truth)
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {(() => {
+                          const activeRows = previewTab === 'target' ? targetRowsPreview : sourceRowsPreview
+                          if (!activeRows || activeRows.length === 0) {
+                            return (
+                              <div style={{ padding: '10px', textAlign: 'center', fontSize: '11px', color: 'var(--fg-muted)', background: 'var(--bg-2)', borderRadius: '4px', border: '1px solid var(--hairline)' }}>
+                                No output preview available.
+                              </div>
+                            )
+                          }
+                          const cols = Object.keys(activeRows[0])
+                          return (
+                            <div style={{ border: '1px solid var(--hairline)', borderRadius: '4px', overflowX: 'auto', background: 'var(--bg-2)' }}>
+                              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', fontFamily: 'var(--font-mono)' }}>
+                                <thead>
+                                  <tr style={{ background: 'rgba(255, 255, 255, 0.03)' }}>
+                                    {cols.map((col) => (
+                                      <th
+                                        key={col}
+                                        style={{
+                                          padding: '5px 8px',
+                                          textAlign: 'left',
+                                          color: 'var(--fg-muted)',
+                                          fontWeight: 600,
+                                          borderBottom: '1px solid var(--hairline)',
+                                          fontSize: '9.5px',
+                                          textTransform: 'uppercase',
+                                          letterSpacing: '0.04em',
+                                          whiteSpace: 'nowrap'
+                                        }}
+                                      >
+                                        {col}
+                                      </th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {activeRows.map((row, i) => (
+                                    <tr
+                                      key={i}
+                                      style={{
+                                        borderBottom: i < activeRows.length - 1 ? '1px solid var(--hairline)' : 'none',
+                                        background: i % 2 === 0 ? 'transparent' : 'rgba(255, 255, 255, 0.015)'
+                                      }}
+                                    >
+                                      {cols.map((col) => {
+                                        const val = row[col]
+                                        const isNull = val === null || val === undefined
+                                        const isEmpty = val === ''
+                                        return (
+                                          <td
+                                            key={col}
+                                            style={{
+                                              padding: '4px 8px',
+                                              color: isNull ? 'var(--fg-muted)' : 'var(--fg)',
+                                              whiteSpace: 'nowrap'
+                                            }}
+                                          >
+                                            {isNull ? (
+                                              <span style={{ color: 'var(--fg-muted)', fontStyle: 'italic', opacity: 0.6 }}>NULL</span>
+                                            ) : isEmpty ? (
+                                              <span style={{ color: 'var(--bad)', fontStyle: 'italic' }}>&quot;&quot;</span>
+                                            ) : (
+                                              String(val)
+                                            )}
+                                          </td>
+                                        )
+                                      })}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )
+                        })()}
+                      </div>
+                    )}
+
+                    {/* Column-level parity summary */}
+                    {columnSummaries.length > 0 && (
+                      <div style={{ marginBottom: '10px' }}>
+                        <div className="mono-label" style={{ fontSize: '9.5px', marginBottom: '5px' }}>COLUMN PARITY</div>
+                        <div style={{ border: '1px solid var(--hairline)', borderRadius: '4px', overflow: 'hidden' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', fontFamily: 'var(--font-mono)' }}>
+                            <thead>
+                              <tr style={{ background: 'var(--bg-2)' }}>
+                                <th style={{ padding: '4px 8px', textAlign: 'left', color: 'var(--fg-muted)', fontWeight: 500, borderBottom: '1px solid var(--hairline)' }}>Column</th>
+                                <th style={{ padding: '4px 8px', textAlign: 'center', color: 'var(--fg-muted)', fontWeight: 500, borderBottom: '1px solid var(--hairline)' }}>Match</th>
+                                <th style={{ padding: '4px 8px', textAlign: 'right', color: 'var(--fg-muted)', fontWeight: 500, borderBottom: '1px solid var(--hairline)' }}>Sum delta</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {columnSummaries.map((col, i) => (
+                                <tr key={i} style={{ borderBottom: i < columnSummaries.length - 1 ? '1px solid var(--hairline)' : 'none' }}>
+                                  <td style={{ padding: '4px 8px', color: 'var(--fg)' }}>{col.column}</td>
+                                  <td style={{ padding: '4px 8px', textAlign: 'center' }}>
+                                    <span style={{
+                                      display: 'inline-block',
+                                      padding: '1px 6px',
+                                      borderRadius: '3px',
+                                      fontSize: '9.5px',
+                                      fontWeight: 600,
+                                      background: col.status === 'MATCH' ? 'rgba(107,210,154,0.12)' : 'rgba(239,68,68,0.10)',
+                                      color: col.status === 'MATCH' ? 'var(--ok)' : 'var(--bad)'
+                                    }}>
+                                      {col.status === 'MATCH' ? `${col.match_rate}%` : col.status}
+                                    </span>
+                                  </td>
+                                  <td style={{ padding: '4px 8px', textAlign: 'right', color: col.sum_delta == null ? 'var(--fg-muted)' : col.sum_delta === 0 ? 'var(--ok)' : 'var(--bad)' }}>
+                                    {col.sum_delta != null ? (col.sum_delta >= 0 ? `+${col.sum_delta}` : `${col.sum_delta}`) : '—'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Missing rows diff table */}
+                    {validationResult.missing_rows_sample?.length > 0 && (
+                      <div style={{ marginBottom: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '5px' }}>
+                          <div className="mono-label" style={{ fontSize: '9.5px' }}>
+                            ROWS PRESENT IN ORACLE — MISSING IN POSTGRES
+                          </div>
+                          <span style={{ fontSize: '9px', padding: '1px 6px', borderRadius: '3px', background: 'rgba(239,68,68,0.12)', color: 'var(--bad)', fontWeight: 600 }}>
+                            {validationResult.total_missing} DROPPED
+                          </span>
+                        </div>
+                        <div style={{ border: '1px solid rgba(239,68,68,0.3)', borderRadius: '4px', overflow: 'hidden' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', fontFamily: 'var(--font-mono)' }}>
+                            {/* Derive column headers from first row if it is an object */}
+                            {typeof validationResult.missing_rows_sample[0] === 'object' && !Array.isArray(validationResult.missing_rows_sample[0]) && (
+                              <thead>
+                                <tr style={{ background: 'rgba(239,68,68,0.07)' }}>
+                                  {Object.keys(validationResult.missing_rows_sample[0]).map((col) => (
+                                    <th key={col} style={{ padding: '4px 8px', textAlign: 'left', color: 'var(--bad)', fontWeight: 600, borderBottom: '1px solid rgba(239,68,68,0.2)', textTransform: 'uppercase', fontSize: '9px' }}>{col}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                            )}
+                            <tbody>
+                              {validationResult.missing_rows_sample.map((row, i) => (
+                                <tr key={i} style={{ background: i % 2 === 0 ? 'rgba(239,68,68,0.04)' : 'transparent', borderBottom: i < validationResult.missing_rows_sample.length - 1 ? '1px solid rgba(239,68,68,0.12)' : 'none' }}>
+                                  {typeof row === 'object' && !Array.isArray(row)
+                                    ? Object.values(row).map((val, j) => (
+                                        <td key={j} style={{ padding: '4px 8px', color: 'var(--bad)' }}>{val}</td>
+                                      ))
+                                    : Array.isArray(row)
+                                      ? row.map((val, j) => <td key={j} style={{ padding: '4px 8px', color: 'var(--bad)' }}>{String(val)}</td>)
+                                      : <td style={{ padding: '4px 8px', color: 'var(--bad)' }}>{String(row)}</td>
+                                  }
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          {validationResult.total_missing > validationResult.missing_rows_sample.length && (
+                            <div style={{ padding: '4px 8px', fontSize: '10px', color: 'var(--fg-muted)', background: 'var(--bg-2)', borderTop: '1px solid rgba(239,68,68,0.15)' }}>
+                              + {validationResult.total_missing - validationResult.missing_rows_sample.length} more rows not shown
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Extra rows (spurious rows in postgres) */}
+                    {extraRowsSample.length > 0 && (
+                      <div style={{ marginBottom: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '5px' }}>
+                          <div className="mono-label" style={{ fontSize: '9.5px' }}>SPURIOUS ROWS IN POSTGRES — NOT IN ORACLE</div>
+                          <span style={{ fontSize: '9px', padding: '1px 6px', borderRadius: '3px', background: 'rgba(251,191,36,0.12)', color: '#d97706', fontWeight: 600 }}>
+                            {validationResult.total_extra} EXTRA
+                          </span>
+                        </div>
+                        <div style={{ border: '1px solid rgba(251,191,36,0.3)', borderRadius: '4px', overflow: 'hidden' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', fontFamily: 'var(--font-mono)' }}>
+                            {typeof extraRowsSample[0] === 'object' && !Array.isArray(extraRowsSample[0]) && (
+                              <thead>
+                                <tr style={{ background: 'rgba(251,191,36,0.07)' }}>
+                                  {Object.keys(extraRowsSample[0]).map((col) => (
+                                    <th key={col} style={{ padding: '4px 8px', textAlign: 'left', color: '#d97706', fontWeight: 600, borderBottom: '1px solid rgba(251,191,36,0.2)', textTransform: 'uppercase', fontSize: '9px' }}>{col}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                            )}
+                            <tbody>
+                              {extraRowsSample.map((row, i) => (
+                                <tr key={i} style={{ background: i % 2 === 0 ? 'rgba(251,191,36,0.04)' : 'transparent', borderBottom: i < extraRowsSample.length - 1 ? '1px solid rgba(251,191,36,0.12)' : 'none' }}>
+                                  {typeof row === 'object' && !Array.isArray(row)
+                                    ? Object.values(row).map((val, j) => (
+                                        <td key={j} style={{ padding: '4px 8px', color: '#d97706' }}>{val}</td>
+                                      ))
+                                    : Array.isArray(row)
+                                      ? row.map((val, j) => <td key={j} style={{ padding: '4px 8px', color: '#d97706' }}>{String(val)}</td>)
+                                      : <td style={{ padding: '4px 8px', color: '#d97706' }}>{String(row)}</td>
+                                  }
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Cell-level value diffs (for Case 2 / Case 3 where row count matches but values differ) */}
+                    {cellDiffs.length > 0 && (
+                      <div style={{ marginBottom: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '5px' }}>
+                          <div className="mono-label" style={{ fontSize: '9.5px' }}>VALUE-LEVEL DRIFT</div>
+                          <span style={{ fontSize: '9px', padding: '1px 6px', borderRadius: '3px', background: 'rgba(239,68,68,0.12)', color: 'var(--bad)', fontWeight: 600 }}>
+                            {cellDiffs.length} CELL{cellDiffs.length !== 1 ? 'S' : ''} DIFFER
+                          </span>
+                        </div>
+                        <div style={{ border: '1px solid rgba(239,68,68,0.3)', borderRadius: '4px', overflow: 'hidden' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', fontFamily: 'var(--font-mono)' }}>
+                            <thead>
+                              <tr style={{ background: 'rgba(239,68,68,0.07)' }}>
+                                <th style={{ padding: '4px 8px', textAlign: 'left', color: 'var(--bad)', fontWeight: 600, borderBottom: '1px solid rgba(239,68,68,0.2)', fontSize: '9px' }}>KEY</th>
+                                <th style={{ padding: '4px 8px', textAlign: 'left', color: 'var(--bad)', fontWeight: 600, borderBottom: '1px solid rgba(239,68,68,0.2)', fontSize: '9px' }}>COLUMN</th>
+                                <th style={{ padding: '4px 8px', textAlign: 'left', color: 'var(--bad)', fontWeight: 600, borderBottom: '1px solid rgba(239,68,68,0.2)', fontSize: '9px' }}>ORACLE VALUE</th>
+                                <th style={{ padding: '4px 8px', textAlign: 'left', color: 'var(--bad)', fontWeight: 600, borderBottom: '1px solid rgba(239,68,68,0.2)', fontSize: '9px' }}>POSTGRES VALUE</th>
+                                <th style={{ padding: '4px 8px', textAlign: 'right', color: 'var(--bad)', fontWeight: 600, borderBottom: '1px solid rgba(239,68,68,0.2)', fontSize: '9px' }}>DELTA</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {cellDiffs.slice(0, 15).map((diff, i) => (
+                                <tr key={i} style={{ borderBottom: i < Math.min(cellDiffs.length, 15) - 1 ? '1px solid rgba(239,68,68,0.1)' : 'none', background: i % 2 === 0 ? 'rgba(239,68,68,0.03)' : 'transparent' }}>
+                                  <td style={{ padding: '4px 8px', color: 'var(--fg-muted)' }}>{diff.key}</td>
+                                  <td style={{ padding: '4px 8px', color: 'var(--fg)' }}>{diff.column}</td>
+                                  <td style={{ padding: '4px 8px', color: 'var(--fg)' }}>{diff.source_value}</td>
+                                  <td style={{ padding: '4px 8px', color: 'var(--bad)' }}>{diff.target_value}</td>
+                                  <td style={{ padding: '4px 8px', textAlign: 'right', color: 'var(--bad)', fontWeight: 600 }}>{diff.delta}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          {cellDiffs.length > 15 && (
+                            <div style={{ padding: '4px 8px', fontSize: '10px', color: 'var(--fg-muted)', background: 'var(--bg-2)', borderTop: '1px solid rgba(239,68,68,0.15)' }}>
+                              + {cellDiffs.length - 15} more diffs not shown
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* AST Studio link */}
+                    <div style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '8px 12px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--hairline)',
+                      borderRadius: '6px',
+                      marginTop: '10px',
+                      fontSize: '11px'
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ color: 'var(--fg)', fontWeight: 600 }}>Compiler AST Lineage:</span>
+                        <span style={{ color: 'var(--fg-muted)' }}>
+                          {astDiff?.summary?.total_changes ? `${astDiff.summary.total_changes} node transformations verified` : 'AST diff ready for inspection'}
+                        </span>
+                      </div>
+                      <Link
+                        to="/ast-diff"
+                        state={{
+                          source_sql: oracleSql,
+                          target_sql: candidateSql || editedCandidateSql || referenceSql,
+                          case_id: selectedCaseId,
+                          case_title: selectedCaseTitle(),
+                          ast_diff: astDiff
+                        }}
+                        style={{
+                          color: '#3b82f6',
+                          textDecoration: 'none',
+                          fontWeight: 500,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '3px'
+                        }}
+                      >
+                        <span>Open AST Studio &rarr;</span>
+                      </Link>
+                    </div>
                   </div>
                 ) : (
                   <div style={{ textAlign: 'center', color: 'var(--fg-muted)', fontSize: '11.5px', paddingTop: '40px' }}>
@@ -1294,190 +1921,14 @@ export default function Workbench() {
                     </p>
                   </div>
                 ) : dossier ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    
-                    {/* Header with Classification badge & Drift count */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className="chip chip-bad" style={{ fontSize: '10px', fontWeight: 600 }}>
-                          {dossier.classification || 'SEMANTIC_DISCREPANCY'}
-                        </span>
-                        <span className="mono" style={{ fontSize: '11px', color: 'var(--fg-muted)' }}>
-                          Attempt {dossier.attempt_count || dossier.total_attempts || attemptCount} of 3
-                        </span>
-                      </div>
-                      {!dossier.proof_gap && dossier.classification !== 'PROOF_GAP' &&
-                        (dossier.total_missing !== undefined || dossier.total_extra !== undefined) &&
-                        ((dossier.total_missing || 0) > 0 || (dossier.total_extra || 0) > 0) && (
-                        <span className="mono" style={{ fontSize: '10.5px', color: 'var(--warn)' }}>
-                          Drift: {dossier.total_missing || 0} missing / {dossier.total_extra || 0} extra rows
-                        </span>
-                      )}
-                    </div>
-
-                    {dossier.summary && (
-                      <div style={{ fontSize: '12px', color: 'var(--fg)', lineHeight: 1.45, padding: '8px 10px', background: 'var(--bg-2)', borderRadius: '6px', border: '1px solid var(--hairline)' }}>
-                        {dossier.summary}
-                      </div>
-                    )}
-
-                    {/* Diagnosis & Hypothesis Card */}
-                    <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '6px', padding: '10px 12px' }}>
-                      <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--warn)', marginBottom: '4px' }}>
-                        REVIEW SUMMARY (RULE-BASED, NOT LLM CONFIDENCE)
-                      </div>
-                      <div style={{ fontSize: '12px', color: 'var(--fg)', lineHeight: 1.45, fontWeight: 500, marginBottom: '6px' }}>
-                        {dossier.agent_best_guess || dossier.last_error}
-                      </div>
-                      {dossier.technical_details && (
-                        <div style={{ fontSize: '11px', color: 'var(--fg-soft)', lineHeight: 1.4, marginTop: '4px', borderTop: '1px solid var(--hairline)', paddingTop: '6px' }}>
-                          <strong>Technical Mechanism:</strong> {dossier.technical_details}
-                        </div>
-                      )}
-                      {dossier.suspect_clause && (
-                        <div style={{ marginTop: '8px' }}>
-                          <div className="mono-label" style={{ fontSize: '9px', color: 'var(--fg-muted)', marginBottom: '3px' }}>
-                            SUSPECT CLAUSE IDENTIFIED:
-                          </div>
-                          <div className="mono" style={{ 
-                            background: 'rgba(255, 107, 107, 0.08)', 
-                            border: '1px solid rgba(255, 107, 107, 0.25)', 
-                            color: 'var(--bad)', 
-                            borderRadius: '4px', 
-                            padding: '6px 8px', 
-                            fontSize: '11px' 
-                          }}>
-                            {dossier.suspect_clause}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Suggested Quick Hints (clickable pills) */}
-                    {dossier.suggested_hints && dossier.suggested_hints.length > 0 && (
-                      <div>
-                        <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--accent-2)', marginBottom: '6px' }}>
-                          RECOMMENDED RESOLUTION GUIDANCE (CLICK TO AUTO-FILL):
-                        </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                          {dossier.suggested_hints.map((hint, idx) => (
-                            <button
-                              key={idx}
-                              type="button"
-                              onClick={() => setHumanHint(hint)}
-                              disabled={isRunning}
-                              style={{
-                                textAlign: 'left',
-                                background: humanHint === hint ? 'rgba(77, 171, 247, 0.15)' : 'var(--bg-2)',
-                                border: `1px solid ${humanHint === hint ? 'var(--accent)' : 'var(--hairline)'}`,
-                                borderRadius: '4px',
-                                padding: '6px 10px',
-                                cursor: 'pointer',
-                                fontSize: '11px',
-                                color: humanHint === hint ? 'var(--fg)' : 'var(--fg-soft)',
-                                transition: 'all 0.15s ease',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between'
-                              }}
-                            >
-                              <span>💡 {hint}</span>
-                              <span className="mono" style={{ fontSize: '10px', color: 'var(--accent-2)' }}>Use Hint ↵</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Missing Rows Peek */}
-                    {dossier.missing_rows_sample && dossier.missing_rows_sample.length > 0 && (
-                      <div style={{ background: 'var(--bg-2)', border: '1px solid var(--hairline)', borderRadius: '4px', padding: '6px 10px' }}>
-                        <div className="mono-label" style={{ fontSize: '9px', color: 'var(--bad)', marginBottom: '3px' }}>
-                          SAMPLE ROWS DISCARDED BY REWRITE:
-                        </div>
-                        <div className="mono" style={{ fontSize: '10px', color: 'var(--bad)', maxHeight: '55px', overflowY: 'auto' }}>
-                          {dossier.missing_rows_sample.map((r, i) => (
-                            <div key={i}>- {JSON.stringify(r)}</div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Interactive Human Guidance Input */}
-                    <div>
-                      <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--fg-muted)', marginBottom: '4px' }}>
-                        PROVIDE GUIDANCE TO AGENT (FREE-FORM OR GENERIC INPUT ACCEPTED):
-                      </div>
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                        <input 
-                          type="text"
-                          value={humanHint}
-                          onChange={(e) => setHumanHint(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && humanHint.trim() && !isRunning) {
-                              runHumanGuidedRetry()
-                            }
-                          }}
-                          placeholder="e.g. 'fix outer join', 'keep 0 count users', 'include jun 30', or click a hint above..."
-                          disabled={isRunning}
-                          style={{
-                            flex: 1,
-                            background: 'var(--bg-2)',
-                            color: 'var(--fg)',
-                            border: '1px solid var(--hairline-2)',
-                            borderRadius: '4px',
-                            padding: '8px 10px',
-                            fontFamily: 'var(--font-sans)',
-                            fontSize: '11.5px',
-                            outline: 'none',
-                          }}
-                        />
-                        <button 
-                          onClick={runHumanGuidedRetry}
-                          disabled={isRunning || !humanHint.trim()}
-                          className="btn-primary"
-                          style={{ padding: '8px 14px', fontSize: '11.5px', whiteSpace: 'nowrap' }}
-                        >
-                          {isRunning ? 'Applying...' : 'Apply Guidance →'}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Edit SQL → validate only (no LLM) */}
-                    <div style={{ marginTop: '12px', borderTop: '1px solid var(--hairline)', paddingTop: '10px' }}>
-                      <div className="mono-label" style={{ fontSize: '9.5px', color: 'var(--fg-muted)', marginBottom: '4px' }}>
-                        OR EDIT TARGET SQL AND RE-TEST (NO LLM):
-                      </div>
-                      <textarea
-                        value={editedCandidateSql || candidateSql}
-                        onChange={(e) => setEditedCandidateSql(e.target.value)}
-                        rows={4}
-                        disabled={isRunning}
-                        style={{
-                          width: '100%',
-                          boxSizing: 'border-box',
-                          background: 'var(--bg-2)',
-                          color: 'var(--fg)',
-                          border: '1px solid var(--hairline-2)',
-                          borderRadius: '4px',
-                          padding: '8px 10px',
-                          fontFamily: 'var(--font-mono)',
-                          fontSize: '11px',
-                          marginBottom: '8px',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        onClick={runValidateOnly}
-                        disabled={isRunning || !(editedCandidateSql || candidateSql).trim()}
-                        className="btn-ghost"
-                        style={{ padding: '7px 14px', fontSize: '11.5px' }}
-                      >
-                        Re-test edited SQL
-                      </button>
-                    </div>
-
-                  </div>
+                  <HumanReviewDossier
+                    dossier={dossier}
+                    onApplyHint={runHumanGuidedRetry}
+                    onEditSqlAndRevalidate={runValidateOnly}
+                    isRunning={isRunning}
+                    editedSql={editedCandidateSql}
+                    setEditedSql={setEditedCandidateSql}
+                  />
                 ) : decision?.passed ? (
                   <div style={{ textAlign: 'center', color: 'var(--ok)', fontSize: '12px', paddingTop: '35px' }}>
                     ✓ Proof passed — query verified in the sandbox. No human review needed for this run.
@@ -1487,6 +1938,45 @@ export default function Workbench() {
                     If automated retries can&apos;t pass, a human review summary and hint box will appear here.
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* TAB 4: AST SEMANTIC DIFF (STUDIO REDIRECT) */}
+            {activeEvidenceTab === 'ast_diff' && (
+              <div style={{
+                padding: '28px 16px',
+                textAlign: 'center',
+                background: 'var(--bg-2)',
+                borderRadius: '8px',
+                border: '1px solid var(--hairline)'
+              }}>
+                <div style={{ fontWeight: 600, fontSize: '13px', color: 'var(--fg)', marginBottom: '6px' }}>
+                  AST Semantic Diff Studio
+                </div>
+                <p style={{ fontSize: '11.5px', color: 'var(--fg-muted)', maxWidth: '420px', margin: '0 auto 14px auto', lineHeight: 1.45 }}>
+                  The AST diff now runs in a dedicated full-viewport studio page with node filtering, clause dual-trees, and dialect preservation proofs.
+                </p>
+                <Link
+                  to="/ast-diff"
+                  state={{
+                    source_sql: oracleSql,
+                    target_sql: candidateSql || editedCandidateSql || referenceSql,
+                    case_id: selectedCaseId,
+                    case_title: selectedCaseTitle(),
+                    ast_diff: astDiff
+                  }}
+                  className="btn-primary"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '7px 16px',
+                    fontSize: '12px',
+                    textDecoration: 'none'
+                  }}
+                >
+                  <span>Launch AST Diff Studio &rarr;</span>
+                </Link>
               </div>
             )}
 
@@ -1520,24 +2010,52 @@ export default function Workbench() {
             </div>
 
             {approvalOptions.length > 1 && (
-              <div style={{ marginBottom: '12px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, color: 'var(--fg)', marginBottom: '6px' }}>
-                  LLM variant
+              <div style={{ marginBottom: '14px' }}>
+                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 600, color: 'var(--fg)', marginBottom: '6px' }}>
+                  Translation Hypothesis / LLM Variant ({approvalOptions.length} distinct candidates available)
                 </label>
                 <select
-                  value={Math.max(0, approvalOptions.findIndex((o) => o.sql === approvalDraftSql))}
+                  value={selectedApprovalOptionIndex}
                   onChange={(e) => {
-                    const opt = approvalOptions[Number(e.target.value)]
+                    const idx = Number(e.target.value)
+                    setSelectedApprovalOptionIndex(idx)
+                    const opt = approvalOptions[idx]
                     if (opt?.sql) {
                       setApprovalDraftSql(opt.sql)
                       if (opt.explanation) setApprovalExplanation(opt.explanation)
                     }
                   }}
-                  style={{ width: '100%', padding: '9px 11px', fontSize: '12.5px', background: 'var(--bg)', border: '1px solid var(--hairline-2)', borderRadius: '6px', color: 'var(--fg)' }}
+                  style={{
+                    width: '100%',
+                    padding: '9px 12px',
+                    fontSize: '12.5px',
+                    background: 'var(--bg)',
+                    border: '1px solid var(--hairline-2)',
+                    borderRadius: '6px',
+                    color: 'var(--fg)',
+                    cursor: 'pointer',
+                    outline: 'none'
+                  }}
                 >
-                  {approvalOptions.map((o, i) => (
-                    <option key={o.index ?? i} value={i}>{o.label || `Candidate ${i + 1}`}</option>
-                  ))}
+                  {approvalOptions.map((o, i) => {
+                    const formatVariantLabel = (raw) => {
+                      if (raw === 'strict_oracle_equivalence' || raw === 'join_on_filters') {
+                        return 'Candidate 1: Strict Oracle Equivalence (NULLIF & Join Relocation)'
+                      }
+                      if (raw === 'ansi_standard' || raw === 'null_and_dates') {
+                        return 'Candidate 2: Standard ANSI PostgreSQL (COALESCE & Canonical Syntax)'
+                      }
+                      if (raw === 'defensive_explicit' || raw === 'literal_mapping') {
+                        return 'Candidate 3: Explicit CASE / Guardrail Formulation'
+                      }
+                      return `Candidate ${i + 1}: ${raw.replace(/_/g, ' ')}`
+                    }
+                    return (
+                      <option key={o.index ?? i} value={i}>
+                        {formatVariantLabel(o.label || '')}
+                      </option>
+                    )
+                  })}
                 </select>
               </div>
             )}

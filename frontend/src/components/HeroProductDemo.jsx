@@ -1,52 +1,60 @@
 import React, { useEffect, useState } from 'react'
 
 const FADE_OUT_MS = 110
-const FADE_IN_MS = 160
 
 const PHASES = [
   {
     id: 'scan',
-    label: 'Scan',
-    title: 'Oracle trap found',
-    body: 'Outer join (+) and date filter on optional table—common silent row-loss pattern.',
-    metric: '2 migration risks',
+    label: '01 · Scan Risks',
+    title: 'Oracle Trap Detected',
+    body: 'Identified (+) outer join and TO_DATE boundary on optional tables—high risk of silent record loss.',
+    metric: '2 dialect risks',
     detail: 'ORACLE_OUTER_JOIN (+) · TO_DATE boundary',
-    dwellMs: 2000,
+    dwellMs: 2200,
   },
   {
     id: 'translate',
-    label: 'Translate',
-    title: 'PostgreSQL candidate',
-    body: 'ANSI LEFT JOIN with predicates moved into ON—ready to run in sandbox.',
-    metric: 'Candidate v2',
-    detail: 'LEFT JOIN orders o ON … AND o.order_tms >= …',
-    dwellMs: 1900,
+    label: '02 · Synthesize',
+    title: 'PostgreSQL Candidate v2',
+    body: 'ANSI LEFT JOIN synthesized with filter predicates relocated into ON clause to protect dormant accounts.',
+    metric: 'SQLGlot + LLM',
+    detail: 'LEFT JOIN orders o ON … AND o.ordered_at >= …',
+    dwellMs: 2200,
+  },
+  {
+    id: 'review',
+    label: '03 · Human Gate',
+    title: 'Human Review & Approval',
+    body: 'Reviewer inspects proposed syntax, DBA notes, and preflight rules before sandbox test execution.',
+    metric: 'Awaiting Gate',
+    detail: 'Zero code touches DuckDB without reviewer sign-off',
+    dwellMs: 2200,
   },
   {
     id: 'measure',
-    label: 'Compare',
-    title: 'Running both queries',
-    body: 'Same retail schema in DuckDB—legacy Oracle-shaped SQL vs target Postgres.',
-    metric: 'Multiset diff',
-    detail: 'Legacy 170 rows · Target computing…',
-    dwellMs: 2100,
+    label: '04 · Dual-DB Sandbox',
+    title: 'Running Dual-DB Proof',
+    body: 'Simultaneously executing Oracle SQL vs candidate PostgreSQL against 2,467 retail records in DuckDB.',
+    metric: 'Multiset Diff',
+    detail: 'Evaluating multiset equality & cell-level delta…',
+    dwellMs: 2200,
   },
   {
-    id: 'diff',
-    label: 'Drift',
-    title: 'Row set mismatch',
-    body: 'First attempt dropped 17 inactive accounts—WHERE clause turned outer join inward.',
-    metric: '17 missing rows',
-    detail: 'Retry with join fix guided by diff evidence',
-    dwellMs: 2300,
+    id: 'ast',
+    label: '05 · AST Diff Studio',
+    title: 'Compiler AST Lineage Verified',
+    body: 'GumTree AST semantic diff proves predicates were relocated into JOIN clauses without pruning.',
+    metric: '46 AST Edits',
+    detail: '1 Move · 2 Dialect Updates · 100% Deterministic Parity',
+    dwellMs: 2400,
   },
   {
     id: 'pass',
-    label: 'Parity',
-    title: 'Sets match',
-    body: 'Independent execution proof—no model confidence score.',
-    metric: '170 / 170',
-    detail: 'Ready for approval or next case',
+    label: '06 · Certified',
+    title: 'Sets Match · Parity Certified',
+    body: '170 / 170 rows match with zero semantic drift. Markdown & PDF Parity Report exported for audit.',
+    metric: '170 / 170 Match',
+    detail: 'Deterministic proof verified · Audit ready',
     dwellMs: 2600,
   },
 ]
@@ -107,18 +115,64 @@ export default function HeroProductDemo() {
             {phase.label}
           </span>
           <span
-            className={`hero-demo-pill mono ${phase.id === 'pass' ? 'hero-demo-pill-ok' : ''} ${phase.id === 'diff' ? 'hero-demo-pill-warn' : ''}`}
+            className={`hero-demo-pill mono ${phase.id === 'pass' || phase.id === 'ast' ? 'hero-demo-pill-ok' : ''} ${phase.id === 'scan' || phase.id === 'review' ? 'hero-demo-pill-warn' : ''}`}
           >
             {phase.metric}
           </span>
         </div>
         <h3 className="hero-demo-title hero-demo-stagger">{phase.title}</h3>
         <p className="hero-demo-body hero-demo-stagger">{phase.body}</p>
+
         {phase.id === 'scan' && (
           <div className="hero-demo-scan-line" aria-hidden="true">
             <span className="hero-demo-scan-beam" />
           </div>
         )}
+
+        {phase.id === 'translate' && (
+          <div style={{
+            background: 'var(--bg-2)',
+            border: '1px solid var(--hairline)',
+            borderRadius: '4px',
+            padding: '8px 10px',
+            fontFamily: 'var(--font-mono)',
+            fontSize: '11px',
+            color: 'var(--fg)',
+            lineHeight: 1.4,
+            marginTop: '8px'
+          }}>
+            <span style={{ color: 'var(--accent)' }}>LEFT JOIN</span> orders o <br />
+            <span style={{ color: 'var(--fg-muted)' }}>ON c.customer_id = o.customer_id</span>
+          </div>
+        )}
+
+        {phase.id === 'review' && (
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            background: 'rgba(245, 158, 11, 0.08)',
+            border: '1px solid rgba(245, 158, 11, 0.25)',
+            borderRadius: '6px',
+            padding: '8px 12px',
+            marginTop: '8px'
+          }}>
+            <span style={{ fontSize: '11px', fontWeight: 600, color: '#f59e0b' }}>
+              Human Approval Required
+            </span>
+            <span style={{
+              fontSize: '10px',
+              padding: '2px 8px',
+              borderRadius: '4px',
+              background: '#f59e0b',
+              color: '#000',
+              fontWeight: 700
+            }}>
+              1-Click Authorize
+            </span>
+          </div>
+        )}
+
         {phase.id === 'measure' && (
           <div className="hero-demo-bars" aria-hidden="true">
             <span className="hero-demo-bar" style={{ animationDelay: '0s' }} />
@@ -126,32 +180,42 @@ export default function HeroProductDemo() {
             <span className="hero-demo-bar" style={{ animationDelay: '0.16s' }} />
           </div>
         )}
-        {phase.id === 'diff' && (
-          <div className="hero-demo-chart hero-demo-chart-animate" aria-hidden="true">
-            <div className="hero-demo-chart-row">
-              <span>Legacy</span>
-              <span className="mono">170</span>
-            </div>
-            <div className="hero-demo-chart-row hero-demo-chart-warn">
-              <span>Target</span>
-              <span className="mono hero-demo-count-drop">153</span>
-            </div>
+
+        {phase.id === 'ast' && (
+          <div style={{
+            display: 'flex',
+            gap: '6px',
+            flexWrap: 'wrap',
+            marginTop: '8px'
+          }}>
+            <span style={{ fontSize: '10px', padding: '3px 8px', borderRadius: '4px', background: 'rgba(59, 130, 246, 0.12)', color: '#3b82f6', border: '1px solid rgba(59, 130, 246, 0.3)', fontWeight: 600 }}>
+              1 Move
+            </span>
+            <span style={{ fontSize: '10px', padding: '3px 8px', borderRadius: '4px', background: 'rgba(245, 158, 11, 0.12)', color: '#f59e0b', border: '1px solid rgba(245, 158, 11, 0.3)', fontWeight: 600 }}>
+              2 Dialect Updates
+            </span>
+            <span style={{ fontSize: '10px', padding: '3px 8px', borderRadius: '4px', background: 'rgba(16, 185, 129, 0.12)', color: '#10b981', border: '1px solid rgba(16, 185, 129, 0.3)', fontWeight: 600 }}>
+              Outer Join Preserved
+            </span>
           </div>
         )}
+
         {phase.id === 'pass' && (
           <div className="hero-demo-chart hero-demo-chart-animate hero-demo-chart-ok" aria-hidden="true">
             <div className="hero-demo-chart-row">
-              <span>Legacy</span>
-              <span className="mono">170</span>
+              <span>Legacy (Oracle 19c)</span>
+              <span className="mono">170 rows</span>
             </div>
             <div className="hero-demo-chart-row">
-              <span>Target</span>
-              <span className="mono">170</span>
+              <span>Target (Postgres 16)</span>
+              <span className="mono">170 rows (100% Match)</span>
             </div>
           </div>
         )}
+
         <p className="hero-demo-foot mono hero-demo-stagger">{phase.detail}</p>
       </div>
+
       <div className="hero-demo-dots" role="tablist" aria-label="Demo steps">
         {PHASES.map((p, i) => (
           <button
@@ -165,9 +229,10 @@ export default function HeroProductDemo() {
           />
         ))}
       </div>
+
       <div className="hero-demo-secondary mono">
         <span className="hero-demo-secondary-dot" aria-hidden="true" />
-        Live workbench loop · scan → translate → approve → prove
+        Live Agentic Loop · Scan → Synthesize → Approve → Sandbox Proof → AST Diff → Certify
       </div>
     </div>
   )

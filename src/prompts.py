@@ -80,9 +80,22 @@ _APPENDIX_ROWNUM = textwrap.dedent("""\
 
 
 _VARIANT_SYSTEM_ADDENDA: dict[str, str] = {
-    "join_on_filters": "STRATEGY: Prioritize correct OUTER JOIN semantics; outer-table filters MUST stay in ON.",
-    "null_and_dates": "STRATEGY: Prioritize NULLIF for strings and half-open date boundaries (< next day).",
-    "literal_mapping": "STRATEGY: Prioritize schema mapping and literal function rewrites (NVL, TRUNC, DECODE).",
+    "strict_oracle_equivalence": (
+        "STRATEGY: Strict Oracle Equivalence. Outer join predicates MUST stay in JOIN ... ON clauses. "
+        "Use COALESCE(NULLIF(col, ''), default) to strictly preserve Oracle's empty-string=NULL behavior. "
+        "Use half-open date boundaries (< next day)."
+    ),
+    "ansi_standard": (
+        "STRATEGY: Standard ANSI PostgreSQL. Use standard ANSI LEFT JOIN ... ON, standard COALESCE(col, default) "
+        "without NULLIF wrappers, and canonical date_trunc."
+    ),
+    "defensive_explicit": (
+        "STRATEGY: Defensive Explicit SQL. Use explicit CASE WHEN conditions for null and empty checks "
+        "(e.g. CASE WHEN col IS NULL OR col = '' THEN default ELSE col END), explicit type casts, and defensive filter placement."
+    ),
+    "join_on_filters": "STRATEGY: Prioritize correct OUTER JOIN semantics; outer-table filters MUST stay in ON, with strict NULLIF handling.",
+    "null_and_dates": "STRATEGY: Prioritize standard ANSI COALESCE without NULLIF wrappers and canonical date boundaries.",
+    "literal_mapping": "STRATEGY: Prioritize explicit CASE WHEN constructs and direct column mapping.",
 }
 
 
