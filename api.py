@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
-import textwrap
 import threading
 from pathlib import Path
 from typing import Optional
@@ -36,136 +35,12 @@ from src.preflight import assess_preflight
 from src.risk_analyzer import analyze as analyze_risks
 from src.invariants import load_rules, save_rules
 from src.parity_report import build_parity_report_markdown
+from src.demo_cases import CASES
 
 ROOT = Path(__file__).parent
 LEGACY_SCHEMA = (ROOT / "schemas" / "legacy_schema.sql").read_text()
 TARGET_SCHEMA = (ROOT / "schemas" / "target_schema.sql").read_text()
 SCHEMA_MAPPING = (ROOT / "schemas" / "schema_mapping.yaml").read_text()
-
-CASES = {
-    "case1": {
-        "id": "case1",
-        "title": "Case 1 — Inactive Customer Audit (Join Semantics)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT c.CUSTOMER_ID,
-                   c.FULL_NAME,
-                   COUNT(o.ORDER_ID) AS total_orders
-            FROM   CUSTOMERS c, ORDERS o
-            WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
-            AND    o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
-            GROUP BY c.CUSTOMER_ID, c.FULL_NAME
-            ORDER BY c.CUSTOMER_ID
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT c.customer_id,
-                   c.full_name,
-                   COUNT(o.order_id) AS total_orders
-            FROM   customers c
-            LEFT JOIN orders o
-              ON   c.customer_id = o.customer_id
-             AND   o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00'
-            GROUP BY c.customer_id, c.full_name
-            ORDER BY c.customer_id
-        """).strip(),
-        "business_intent": (
-            "List ALL customers (including those with zero recent orders) and count "
-            "orders placed on or after 2021-06-01. Customers with no qualifying orders "
-            "must appear with a count of 0 — not be silently excluded."
-        ),
-        "risk_hint": "Oracle (+) outer join → naive translators drop 13 dormant customers (170→157 rows)",
-    },
-    "case2": {
-        "id": "case2",
-        "title": "Case 2 — Monthly Surcharge Aggregation (NULL Semantics)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT NVL(o.ORDER_STATUS, 'STANDARD') AS status_group,
-                   COUNT(DISTINCT o.ORDER_ID)        AS order_count,
-                   ROUND(SUM(NVL(oi.SURCHARGE_AMT, 0)), 2) AS total_surcharges
-            FROM   ORDERS o
-            JOIN   ORDER_ITEMS oi ON o.ORDER_ID = oi.ORDER_ID
-            GROUP BY NVL(o.ORDER_STATUS, 'STANDARD')
-            ORDER BY status_group
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT COALESCE(NULLIF(o.order_status, ''), 'STANDARD') AS status_group,
-                   COUNT(DISTINCT o.order_id)                        AS order_count,
-                   ROUND(SUM(COALESCE(oi.surcharge_amount, 0)), 2)  AS total_surcharges
-            FROM   orders o
-            JOIN   order_items oi ON o.order_id = oi.order_id
-            GROUP BY COALESCE(NULLIF(o.order_status, ''), 'STANDARD')
-            ORDER BY status_group
-        """).strip(),
-        "business_intent": (
-            "Group order surcharges by status. Treat both NULL and empty-string '' "
-            "statuses as 'STANDARD'. Expect exactly 4 groups: CANCELLED, COMPLETE, "
-            "REFUNDED, STANDARD."
-        ),
-        "risk_hint": "Oracle '' = NULL; bare COALESCE misses empty strings → creates spurious blank group",
-    },
-    "case3": {
-        "id": "case3",
-        "title": "Case 3 — Quarter-End Revenue Report (Date Boundary)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT o.STORE_ID,
-                   TRUNC(o.ORDER_TMS, 'Q') AS fiscal_quarter,
-                   COUNT(DISTINCT o.ORDER_ID) AS total_orders,
-                   ROUND(SUM(oi.UNIT_PRICE * oi.QUANTITY), 2) AS total_revenue
-            FROM   ORDERS o
-            JOIN   ORDER_ITEMS oi ON o.ORDER_ID = oi.ORDER_ID
-            WHERE  o.ORDER_TMS <= TO_DATE('2021-06-30', 'YYYY-MM-DD')
-            GROUP BY o.STORE_ID, TRUNC(o.ORDER_TMS, 'Q')
-            ORDER BY o.STORE_ID, fiscal_quarter
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT o.store_id,
-                   date_trunc('quarter', o.ordered_at) AS fiscal_quarter,
-                   COUNT(DISTINCT o.order_id)           AS total_orders,
-                   ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue
-            FROM   orders o
-            JOIN   order_items oi ON o.order_id = oi.order_id
-            WHERE  o.ordered_at < DATE '2021-07-01'
-            GROUP BY o.store_id, date_trunc('quarter', o.ordered_at)
-            ORDER BY o.store_id, fiscal_quarter
-        """).strip(),
-        "business_intent": (
-            "Aggregate quarterly revenue by store up to end-of-Q2 2021. "
-            "Must include ALL orders placed on June 30 (including 23:59:59). "
-            "Revenue invariant: total must match reference sum to within $0.01."
-        ),
-        "risk_hint": "<= TO_DATE('2021-06-30') truncates at midnight → $66.68 revenue drift",
-    },
-    "case4": {
-        "id": "case4",
-        "title": "Case 4 — Churn Risk Customer Retention (Steward Policy Escalation)",
-        "oracle_sql": textwrap.dedent("""\
-            SELECT c.CUSTOMER_ID,
-                   c.FULL_NAME,
-                   COUNT(o.ORDER_ID) AS total_orders
-            FROM   CUSTOMERS c, ORDERS o
-            WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
-              AND  o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
-            GROUP BY c.CUSTOMER_ID, c.FULL_NAME
-            ORDER BY c.CUSTOMER_ID
-        """).strip(),
-        "reference_sql": textwrap.dedent("""\
-            SELECT c.customer_id,
-                   c.full_name,
-                   COUNT(o.order_id) AS total_orders
-            FROM   customers c
-            LEFT JOIN orders o
-              ON   c.customer_id = o.customer_id
-             AND   o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00'
-            GROUP BY c.customer_id, c.full_name
-            ORDER BY c.customer_id;
-        """).strip(),
-        "business_intent": (
-            "Audit customer activity and count orders placed on or after 2021-06-01. "
-            "When outer join filter displacement risks silent customer drops, "
-            "escalate to DBA steward for policy resolution."
-        ),
-        "risk_hint": "Oracle (+) outer join in WHERE drops 13 dormant customers → Escalate to Steward Decision Gate",
-    },
-}
 
 app = FastAPI(title="QueryShift API", version="1.0.0")
 

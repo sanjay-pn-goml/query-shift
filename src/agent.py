@@ -55,7 +55,6 @@ class ModernizationRequest:
     target_schema:   str
     schema_mapping:  str = ""
     business_intent: str = ""
-    invariants:      list[str] = field(default_factory=list)
     reference_sql:   str = ""
     preflight_acknowledged: bool = False
     preflight_answers:     dict = field(default_factory=dict)
@@ -245,7 +244,7 @@ def act_node(state: ModernizationState) -> dict:
             target_schema=llm_ctx["target_schema"],
             invariants_block=llm_ctx["invariants_block"],
             proof_mode_line=llm_ctx["proof_mode_line"],
-            transpile_preview=llm_ctx["transpile_preview"],
+            transpile_preview=llm_ctx["transpile_preview"] if attempts == 1 else "",
         )
         return {
             "candidate_sql": resp.candidate_sql,
@@ -278,9 +277,9 @@ def act_node(state: ModernizationState) -> dict:
                 target_schema=llm_ctx["target_schema"],
                 invariants_block=llm_ctx["invariants_block"],
                 proof_mode_line=llm_ctx["proof_mode_line"],
-                transpile_preview=llm_ctx["transpile_preview"],
+                transpile_preview=llm_ctx["transpile_preview"] if attempts == 1 else "",
             )
-            labels = ["strict_oracle_equivalence", "ansi_standard", "defensive_explicit"]
+            labels = llm_client.VARIANT_LABELS
             options = []
             seen_sqls = set()
             for i, resp in enumerate(variants):
@@ -323,7 +322,7 @@ def act_node(state: ModernizationState) -> dict:
             target_schema=llm_ctx["target_schema"],
             invariants_block=llm_ctx["invariants_block"],
             proof_mode_line=llm_ctx["proof_mode_line"],
-            transpile_preview=llm_ctx["transpile_preview"],
+            transpile_preview=llm_ctx["transpile_preview"] if attempts == 1 else "",
             retry_guidance=llm_ctx["retry_guidance"] if attempts > 1 else None,
         )
         return {
@@ -379,54 +378,6 @@ def preflight_halt_node(state: ModernizationState) -> dict:
     }
 
 
-KNOWN_CASES = [
-    {
-        "keywords": ["customer_id(+)", "order_tms(+)"],
-        "reference_sql": (
-            "SELECT c.customer_id, c.full_name, COUNT(o.order_id) AS total_orders "
-            "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
-            "AND o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00' "
-            "GROUP BY c.customer_id, c.full_name ORDER BY c.customer_id;"
-        ),
-    },
-    {
-        "keywords": ["nvl(o.order_status", "status_group"],
-        "reference_sql": (
-            "SELECT COALESCE(NULLIF(o.order_status, ''), 'STANDARD') AS status_group, "
-            "COUNT(DISTINCT o.order_id) AS order_count, "
-            "ROUND(SUM(COALESCE(oi.surcharge_amount, 0)), 2) AS total_surcharges "
-            "FROM orders o JOIN order_items oi ON o.order_id = oi.order_id "
-            "GROUP BY COALESCE(NULLIF(o.order_status, ''), 'STANDARD') ORDER BY status_group;"
-        ),
-    },
-    {
-        "keywords": ["trunc(o.order_tms, 'q')", "fiscal_quarter"],
-        "reference_sql": (
-            "SELECT o.store_id, date_trunc('quarter', o.ordered_at) AS fiscal_quarter, "
-            "COUNT(DISTINCT o.order_id) AS total_orders, "
-            "ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue "
-            "FROM orders o JOIN order_items oi ON o.order_id = oi.order_id "
-            "WHERE o.ordered_at < DATE '2021-07-01' "
-            "GROUP BY o.store_id, date_trunc('quarter', o.ordered_at) ORDER BY o.store_id, fiscal_quarter;"
-        ),
-    },
-    {
-        "keywords": ["high_volume_orders", "avg_basket_size"],
-        "reference_sql": (
-            "SELECT o.store_id, "
-            "COUNT(DISTINCT o.order_id) AS high_volume_orders, "
-            "ROUND(AVG(oi.unit_price * oi.quantity), 2) AS avg_basket_size "
-            "FROM orders o "
-            "JOIN order_items oi ON o.order_id = oi.order_id "
-            "WHERE o.order_status = 'COMPLETE' "
-            "GROUP BY o.store_id "
-            "HAVING COUNT(DISTINCT o.order_id) > 50 "
-            "ORDER BY high_volume_orders DESC;"
-        ),
-    },
-]
-
-
 def _dataframe_to_preview(df: Optional[pd.DataFrame], limit: int = 10) -> list[dict[str, Any]]:
     """Convert dataframe rows to JSON-safe dictionary previews."""
     if df is None or df.empty:
@@ -446,13 +397,6 @@ def _measure_candidate(
     """Execute candidate SQL and run multiset + invariant proof."""
     rules_doc = load_rules()
     reference_sql = (reference_sql or "").strip()
-
-    if not reference_sql:
-        clean_oracle = oracle_sql.lower()
-        for kc in KNOWN_CASES:
-            if all(k in clean_oracle for k in kc["keywords"]):
-                reference_sql = kc["reference_sql"].strip()
-                break
 
     oracle_conn = None
     target_conn = None
@@ -887,12 +831,6 @@ def route_after_diagnose(state: ModernizationState) -> str:
     return "human_review_node"
 
 
-def route_after_act(state: ModernizationState) -> str:
-    if state.get("require_steward_review"):
-        return "measure_node"
-    return "steward_approval_node"
-
-
 def route_after_human_review(state: ModernizationState) -> str:
     if state.get("human_hint"):
         return "act_node"
@@ -905,7 +843,14 @@ GRAPH_CHECKPOINTER = MemorySaver()
 
 
 def create_modernization_graph() -> Any:
-    """Constructs and compiles the QueryShift LangGraph workflow."""
+    """Constructs and compiles the QueryShift LangGraph workflow.
+
+    Standard flow: plan → preflight → act → steward_approval (interrupt) → measure
+      → diagnose → pass | act (retry) | human_review (interrupt).
+
+    When ``require_steward_review`` is true (Case 4 / policy mode), diagnose routes to
+    human_review even on pass until the steward supplies ``human_hint`` (policy choice).
+    """
     workflow = StateGraph(ModernizationState)
 
     workflow.add_node("plan_node", plan_node)
@@ -929,14 +874,7 @@ def create_modernization_graph() -> Any:
         },
     )
     workflow.add_edge("preflight_halt_node", END)
-    workflow.add_conditional_edges(
-        "act_node",
-        route_after_act,
-        {
-            "measure_node": "measure_node",
-            "steward_approval_node": "steward_approval_node",
-        },
-    )
+    workflow.add_edge("act_node", "steward_approval_node")
     workflow.add_edge("steward_approval_node", "measure_node")
     workflow.add_edge("measure_node", "diagnose_node")
     workflow.add_conditional_edges(
@@ -1275,12 +1213,7 @@ def modernize_sql(
         "preflight_acknowledged":  request.preflight_acknowledged,
         "preflight_answers":       request.preflight_answers or {},
         "multi_candidate":         request.multi_candidate,
-        "require_steward_review":  bool(
-            request.require_steward_review
-            or "policy resolution" in (request.business_intent or "").lower()
-            or "steward" in (request.business_intent or "").lower()
-            or "case 4" in (request.business_intent or "").lower()
-        ),
+        "require_steward_review":  bool(request.require_steward_review),
         "run_id":                  rid,
         "attempts":                initial_attempts,
         "max_auto_attempts":       max_auto,

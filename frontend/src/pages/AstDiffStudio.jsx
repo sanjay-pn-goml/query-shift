@@ -1,72 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-
-const DEFAULT_CASES = [
-  {
-    id: 'case1',
-    title: 'Case 1 — Inactive Customer Audit (Join Semantics)',
-    oracle_sql: `SELECT c.CUSTOMER_ID,
-       c.FULL_NAME,
-       COUNT(o.ORDER_ID) AS total_orders
-FROM   CUSTOMERS c, ORDERS o
-WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
-AND    o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
-GROUP BY c.CUSTOMER_ID, c.FULL_NAME
-ORDER BY c.CUSTOMER_ID`,
-    target_sql: `SELECT c.customer_id,
-       c.full_name,
-       COUNT(o.order_id) AS total_orders
-FROM customers c
-LEFT JOIN orders o ON c.customer_id = o.customer_id AND o.ordered_at >= DATE '2021-06-01'
-GROUP BY c.customer_id, c.full_name
-ORDER BY c.customer_id`
-  },
-  {
-    id: 'case2',
-    title: 'Case 2 — FY2023 Executive Revenue Dashboard (Date & NULL)',
-    oracle_sql: `SELECT TRUNC(o.ORDER_TMS, 'MM') AS sales_month,
-       NVL(c.REGION_CODE, 'UNASSIGNED') AS region,
-       SUM(o.AMOUNT_DUE) AS gross_revenue
-FROM   ORDERS o, CUSTOMERS c
-WHERE  o.CUSTOMER_ID = c.CUSTOMER_ID(+)
-AND    o.ORDER_TMS >= TO_DATE('2023-01-01', 'YYYY-MM-DD')
-AND    o.ORDER_TMS <  TO_DATE('2024-01-01', 'YYYY-MM-DD')
-GROUP BY TRUNC(o.ORDER_TMS, 'MM'), NVL(c.REGION_CODE, 'UNASSIGNED')
-ORDER BY sales_month, region`,
-    target_sql: `SELECT DATE_TRUNC('month', o.ordered_at) AS sales_month,
-       COALESCE(c.region_code, 'UNASSIGNED') AS region,
-       SUM(o.amount_due) AS gross_revenue
-FROM orders o
-LEFT JOIN customers c ON o.customer_id = c.customer_id
-WHERE o.ordered_at >= DATE '2023-01-01'
-  AND o.ordered_at < DATE '2024-01-01'
-GROUP BY DATE_TRUNC('month', o.ordered_at), COALESCE(c.region_code, 'UNASSIGNED')
-ORDER BY sales_month, region`
-  },
-  {
-    id: 'case3',
-    title: 'Case 3 — Active High-Value Accounts (Join Ordering & Status)',
-    oracle_sql: `SELECT c.CUSTOMER_ID,
-       c.FULL_NAME,
-       c.CREDIT_LIMIT,
-       NVL(o.ORDER_COUNT, 0) AS total_orders
-FROM   CUSTOMERS c,
-       (SELECT CUSTOMER_ID, COUNT(*) AS ORDER_COUNT FROM ORDERS WHERE STATUS = 'SHIPPED' GROUP BY CUSTOMER_ID) o
-WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
-AND    c.IS_ACTIVE = 1
-ORDER BY c.CUSTOMER_ID`,
-    target_sql: `SELECT c.customer_id,
-       c.full_name,
-       c.credit_limit,
-       COALESCE(o.order_count, 0) AS total_orders
-FROM customers c
-LEFT JOIN (
-  SELECT customer_id, COUNT(*) AS order_count FROM orders WHERE status = 'SHIPPED' GROUP BY customer_id
-) o ON c.customer_id = o.customer_id
-WHERE c.is_active = TRUE
-ORDER BY c.customer_id`
-  }
-]
+import { fetchDemoCases, findDemoCase, caseToAstPair } from '../api/demoCases'
 
 const TYPE_STYLES = {
   MOVE: { bg: 'rgba(59, 130, 246, 0.1)', border: 'rgba(59, 130, 246, 0.28)', text: '#3b82f6', label: 'MOVE' },
@@ -81,12 +15,11 @@ export default function AstDiffStudio() {
   const navState = location.state || {}
 
   const initialCaseId = navState.case_id || 'case1'
+  const [demoCases, setDemoCases] = useState([])
   const [selectedCaseId, setSelectedCaseId] = useState(initialCaseId)
-  
-  const selectedCaseObj = DEFAULT_CASES.find(c => c.id === selectedCaseId) || DEFAULT_CASES[0]
 
-  const [sourceSql, setSourceSql] = useState(navState.source_sql || selectedCaseObj.oracle_sql)
-  const [targetSql, setTargetSql] = useState(navState.target_sql || selectedCaseObj.target_sql)
+  const [sourceSql, setSourceSql] = useState(navState.source_sql || '')
+  const [targetSql, setTargetSql] = useState(navState.target_sql || '')
   const [astDiff, setAstDiff] = useState(navState.ast_diff || null)
   const [isLoading, setIsLoading] = useState(false)
   const [activeFilter, setActiveFilter] = useState('ALL') // 'ALL' | 'MOVE' | 'UPDATE' | 'INSERT' | 'REMOVE'
@@ -116,19 +49,35 @@ export default function AstDiffStudio() {
   }
 
   useEffect(() => {
-    if (!astDiff) {
-      fetchAstDiff(sourceSql, targetSql)
-    }
+    let cancelled = false
+    fetchDemoCases()
+      .then((cases) => {
+        if (cancelled) return
+        const studioCases = cases.filter((c) => c.id !== 'custom' && c.oracle_sql)
+        setDemoCases(studioCases)
+        const pick = findDemoCase(studioCases, initialCaseId) || studioCases[0]
+        if (pick && !navState.source_sql) {
+          const pair = caseToAstPair(pick)
+          setSourceSql(pair.sourceSql)
+          setTargetSql(pair.targetSql)
+          fetchAstDiff(pair.sourceSql, pair.targetSql)
+        } else if (navState.source_sql && navState.target_sql && !astDiff) {
+          fetchAstDiff(navState.source_sql, navState.target_sql)
+        }
+      })
+      .catch((err) => console.error('Failed to load demo cases', err))
+    return () => { cancelled = true }
   }, [])
 
   const handleCaseChange = (e) => {
     const caseId = e.target.value
     setSelectedCaseId(caseId)
-    const found = DEFAULT_CASES.find(c => c.id === caseId)
+    const found = findDemoCase(demoCases, caseId)
     if (found) {
-      setSourceSql(found.oracle_sql)
-      setTargetSql(found.target_sql)
-      fetchAstDiff(found.oracle_sql, found.target_sql)
+      const pair = caseToAstPair(found)
+      setSourceSql(pair.sourceSql)
+      setTargetSql(pair.targetSql)
+      fetchAstDiff(pair.sourceSql, pair.targetSql)
     }
   }
 
@@ -218,7 +167,7 @@ export default function AstDiffStudio() {
               outline: 'none'
             }}
           >
-            {DEFAULT_CASES.map(c => (
+            {demoCases.map(c => (
               <option key={c.id} value={c.id}>{c.title}</option>
             ))}
           </select>

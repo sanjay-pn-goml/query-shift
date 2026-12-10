@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from dotenv import load_dotenv
 
 from src import prompts
 
 load_dotenv()
+
+_ALLOW_LLM_FALLBACK = os.getenv("PARITY_ALLOW_LLM_FALLBACK", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "demo",
+)
 
 try:
     from openai import OpenAI
@@ -156,7 +166,12 @@ def _fallback_synthesis(system: str, user: str, error_msg: str) -> str:
 
 def _chat(system: str, user: str, temperature: float) -> str:
     if not _OPENAI_AVAILABLE or _client is None:
-        return _fallback_synthesis(system, user, "OpenAI client not configured.")
+        if _ALLOW_LLM_FALLBACK:
+            return _fallback_synthesis(system, user, "OpenAI client not configured.")
+        raise RuntimeError(
+            "OpenAI is not configured. Set OPENAI_API_KEY in .env or enable "
+            "PARITY_ALLOW_LLM_FALLBACK=demo for offline demo synthesis."
+        )
     try:
         response = _client.chat.completions.create(
             model=_MODEL,
@@ -168,7 +183,9 @@ def _chat(system: str, user: str, temperature: float) -> str:
         )
         return response.choices[0].message.content or ""
     except Exception as exc:
-        return _fallback_synthesis(system, user, str(exc))
+        if _ALLOW_LLM_FALLBACK:
+            return _fallback_synthesis(system, user, str(exc))
+        raise
 
 
 def translate(
@@ -189,8 +206,8 @@ def translate(
     retry_guidance: dict[str, Any] | None = None,
 ) -> LLMResponse:
     """Call the LLM to translate Oracle SQL to PostgreSQL."""
-    system = prompts.build_system_prompt(risk_flags=risk_flags or [])
-    user_prompt = prompts.build_user_prompt(
+    built = prompts.build_translation_prompts(
+        risk_flags=risk_flags,
         oracle_sql=oracle_sql,
         risk_flags_block=risk_flags_block,
         schema_context=schema_context,
@@ -204,9 +221,21 @@ def translate(
         retry_guidance=retry_guidance,
         human_hint=human_hint,
     )
-    raw_text = _chat(system, user_prompt, temperature)
+    logger.info(
+        "LLM translate prompts version=%s fingerprint=%s user_chars=%s",
+        built.version,
+        built.fingerprint,
+        built.user_char_count,
+    )
+    raw_text = _chat(built.system, built.user, temperature)
     return _parse_response(raw_text)
 
+
+VARIANT_LABELS: list[str] = [
+    "strict_oracle_equivalence",
+    "ansi_standard",
+    "defensive_explicit",
+]
 
 _VARIANT_STRATEGIES: list[tuple[str, str]] = [
     (
@@ -244,11 +273,9 @@ def translate_variants(
     """Generate multiple translation candidates with different emphasis strategies."""
     variants: list[LLMResponse] = []
     for label, strategy in _VARIANT_STRATEGIES[:max_variants]:
-        system = prompts.build_system_prompt(
-            risk_flags=risk_flags or [],
+        built = prompts.build_translation_prompts(
+            risk_flags=risk_flags,
             variant_label=label,
-        )
-        user_prompt = prompts.build_user_prompt(
             oracle_sql=oracle_sql,
             risk_flags_block=risk_flags_block,
             schema_context=schema_context,
@@ -260,7 +287,14 @@ def translate_variants(
             transpile_preview=transpile_preview,
             translation_strategy=f"({label}) {strategy}",
         )
-        raw_text = _chat(system, user_prompt, 0.1)
+        logger.info(
+            "LLM variant=%s prompts version=%s fingerprint=%s user_chars=%s",
+            label,
+            built.version,
+            built.fingerprint,
+            built.user_char_count,
+        )
+        raw_text = _chat(built.system, built.user, 0.1)
         parsed = _parse_response(raw_text)
         variants.append(
             LLMResponse(

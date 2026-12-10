@@ -2,11 +2,25 @@
 
 > An agentic SQL modernization engine that migrates legacy Oracle SQL to PostgreSQL 16 and proves mathematical correctness through isolated execution—not LLM confidence scores.
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![LangGraph](https://img.shields.io/badge/orchestration-LangGraph-orange.svg)](https://github.com/langchain-ai/langgraph)
-[![DuckDB](https://img.shields.io/badge/sandbox-DuckDB_1.0-yellow.svg)](https://duckdb.org/)
-[![SQLGlot](https://img.shields.io/badge/compiler-SQLGlot-purple.svg)](https://github.com/tobymao/sqlglot)
-[![React Vite](https://img.shields.io/badge/frontend-React_18_+_Vite-61dafb.svg)](https://vitejs.dev/)
+![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)
+![LangGraph](https://img.shields.io/badge/orchestration-LangGraph-orange.svg)
+![DuckDB](https://img.shields.io/badge/sandbox-DuckDB_1.0-yellow.svg)
+![SQLGlot](https://img.shields.io/badge/compiler-SQLGlot-purple.svg)
+![React Vite](https://img.shields.io/badge/frontend-React_18_+_Vite-61dafb.svg)
+
+---
+
+This repository is **wired to demonstrate an idea** for a hackathon proof-of-concept: *translate legacy Oracle SQL, let a human approve before execution, and prove parity in a sandbox instead of trusting model confidence.*
+
+It is **not** a production-ready migration platform. The **LangGraph** workflow (`plan` → `preflight` → `act` → steward approve → `measure` → `diagnose` → pass / retry / human review) is real enough to run the demo cases end-to-end, but **production-level practices are not fully implemented**. Treat the graph nodes as **orchestration sketches** that show how scan, translate, proof, and HITL could fit together not as hardened services.
+
+| In scope for this POC | Not wired to prod standards (yet) |
+| --------------------- | --------------------------------- |
+| One shared graph + DuckDB proof loop for demo cases | Durable checkpoints (`MemorySaver` only; no clustered persistence) |
+| Deterministic multiset + YAML proof rules | Per-tenant sandboxes, query timeouts, cost/rate limits |
+| Steward approve + human review interrupts | AuthZ on `run_id`, audit logging, PII-safe prompt retention |
+| Demo fixtures in `schemas/demo_cases.yaml` | Arbitrary customer SQL at scale without reference/rules |
+| Optional `PARITY_ALLOW_LLM_FALLBACK=demo` for air-gap demos | Offline fallback disabled by default; not a substitute for the LLM in prod |
 
 ---
 
@@ -21,6 +35,7 @@ The real headache is **silent semantic drift**—queries that compile cleanly, e
 3. **Date Boundary Truncations**: Filtering `<= TO_DATE('2021-06-30')` in Oracle truncates at `00:00:00`. Any transaction that happened on the afternoon of June 30 is dropped, leaving a financial discrepancy at quarter close.
 
 Most migration tools today fall into one of three buckets:
+
 - **Transpilers (AWS SCT, SnowConvert)**: They convert syntax reasonably well, but they don't understand relational semantics. When `(+)` or `NVL` behave differently across engines, they fail quietly.
 - **Data Differs (Datafold, Monte Carlo)**: They are great at pointing out that table A and table B don't match, but they don't rewrite or repair the broken SQL queries for you.
 - **LLM Converters**: They can write plausible SQL, but having an LLM grade its own output and say *"I am 98% confident this query is equivalent"* is meaningless.
@@ -51,6 +66,7 @@ flowchart TD
 ```
 
 ### The Modernization Cycle
+
 1. **Plan**: We run the Oracle SQL through `sqlglot` and custom dialect rules to spot known hazards (`(+)` outer joins, `TRUNC`, `NVL`, `TO_DATE`).
 2. **Act**: The model synthesizes candidate PostgreSQL queries using target schema context and dialect mapping rules.
 3. **Approve**: A human checkpoint lets you inspect or tweak the candidate SQL before anything touches a database engine.
@@ -63,17 +79,21 @@ flowchart TD
 ## What Makes QueryShift Different
 
 ### 1. AST Semantic Diffing, Not Line Diffs
+
 Traditional `git diff` is noisy for SQL. Change an indentation, add a newline, or reorder column aliases, and you get walls of red and green.
 
 We built an **AST Diff Studio** powered by `sqlglot.diff`. It parses both queries into abstract syntax trees and tells you the exact structural transformation:
+
 - `MOVE`: A filter was relocated from `WHERE` to `LEFT JOIN ... ON`.
 - `UPDATE`: `NVL()` was swapped for `COALESCE(NULLIF())`.
 - `INSERT` / `REMOVE`: Redundant clauses or alias changes.
 
 ### 2. Proof Contracts (When Reference SQL Doesn't Exist)
+
 In the real world, you don't always have a trusted PostgreSQL reference query sitting around to diff against. 
 
 In the **Contracts** tab (`/contracts`), you can define declarative invariant rules in YAML:
+
 - **Uniqueness Invariants**: Ensure child joins haven't duplicated primary keys.
 - **Non-Null Invariants**: Verify aggregated financial figures never evaluate to `NULL`.
 - **Row Count Bounds**: Catch Cartesian explosions or unintended record filtering.
@@ -81,9 +101,11 @@ In the **Contracts** tab (`/contracts`), you can define declarative invariant ru
 If a query has neither a reference SQL nor matching contracts, QueryShift stops and flags a `PROOF_GAP`—it refuses to give a false green checkmark.
 
 ### 3. Human Steward Review
+
 When an automated loop gets stuck or encounters an intentional policy question (e.g. should inactive customers count as 0 or be excluded?), it shouldn't guess. 
 
 QueryShift surfaces a **Human Review Dossier** showing:
+
 - Exact row delta (`-13 missing / +0 extra`).
 - Suspect clause in the candidate SQL.
 - Two or three concrete resolution paths. Clicking a resolution passes human guidance back to the agent, which applies the fix and re-verifies the output.
@@ -106,10 +128,11 @@ We included four preloaded queries in the workbench that demonstrate real-world 
 ## Platform Walkthrough
 
 ### Pages
-- **`/workbench`**: The main workspace. Select a preloaded case or paste custom SQL. Watch the LangGraph execution pipeline live via Server-Sent Events (SSE), inspect multiset row diffs, review generated AST transformations, and view execution output tables.
-- **`/ast-diff`**: Standalone visual AST diff studio. Compare queries across Oracle, PostgreSQL, DuckDB, Snowflake, and BigQuery.
-- **`/contracts`**: View and edit the YAML invariant rules that govern query verification.
-- **`/`**: The landing page introducing the problem space and architecture.
+
+- `/workbench`: The main workspace. Select a preloaded case or paste custom SQL. Watch the LangGraph execution pipeline live via Server-Sent Events (SSE), inspect multiset row diffs, review generated AST transformations, and view execution output tables.
+- `/ast-diff`: Standalone visual AST diff studio. Compare queries across Oracle, PostgreSQL, DuckDB, Snowflake, and BigQuery.
+- `/contracts`: View and edit the YAML invariant rules that govern query verification.
+- `/`: The landing page introducing the problem space and architecture.
 
 ---
 
@@ -123,17 +146,19 @@ starter-pack/
 │   ├── legacy_schema.sql     # Oracle 19c schema (customers, orders, order_items)
 │   ├── target_schema.sql     # PostgreSQL 16 schema
 │   ├── schema_mapping.yaml   # Dialect column & table mapping rules
+│   ├── demo_cases.yaml       # Demo Oracle SQL + reference Postgres (Workbench cases 1–4)
 │   └── proof_rules.yaml      # Declarative invariant proof rules
 ├── src/
 │   ├── agent.py              # LangGraph StateGraph (Plan -> Act -> Measure -> Diagnose -> Heal)
+│   ├── demo_cases.py         # Loads demo_cases.yaml for GET /api/cases
 │   ├── ast_diff.py           # AST tree differencing via SQLGlot
 │   ├── database.py           # DuckDB runner with AST safety checks (blocks write ops)
 │   ├── diagnosis.py          # Deterministic failure classifier & steward suggestion generator
 │   ├── invariants.py         # Invariant rules evaluator
-│   ├── llm_client.py         # LLM translation with offline fallback for air-gapped demos
+│   ├── llm_client.py         # LLM translation (optional PARITY_ALLOW_LLM_FALLBACK=demo)
+│   ├── prompts.py            # Prompt templates (used only by act_node / llm_client)
 │   ├── parity_report.py      # Exportable Markdown audit report generator
 │   ├── preflight.py          # Ambiguity scanner
-│   ├── prompts.py            # Prompt engineering templates
 │   ├── risk_analyzer.py      # Static dialect hazard detection
 │   └── validator.py          # Multiset row/cell comparator
 ├── frontend/                 # React 18 + Vite UI
@@ -144,12 +169,33 @@ starter-pack/
 
 ---
 
+## For teams
+
+| Question | Start here |
+|----------|------------|
+| How is the agent wired? | `src/agent.py` — `create_modernization_graph()`, node functions, `interrupt_after` |
+| What does the LLM see? | `src/prompts.py` (`PROMPT_VERSION`, fingerprint logged per call) + `src/llm_client.py` (only **Act**) |
+| How is pass/fail decided? | `measure_node` → `validator.py` multiset + `invariants.py` / `schemas/proof_rules.yaml` |
+| Why did retry attempt 2 fire? | `src/diagnosis.py` → `retry_guidance` in the next user prompt |
+| Demo SQL fixtures | `schemas/demo_cases.yaml` (UI loads via `GET /api/cases`) |
+| Change proof contracts | `/contracts` or edit `schemas/proof_rules.yaml` |
+
+**LangGraph flow (all cases):** `plan` → `preflight` → `act` → **steward approve** (pause) → `measure` → `diagnose` → pass, retry (`act`), or human review (pause). Case 4 sets `require_steward_review: true` in YAML so a passing measure still routes to steward policy review until you submit guidance.
+
+**Environment:**
+
+- `OPENAI_API_KEY` — required for real translation (recommended for exploration).
+- `PARITY_ALLOW_LLM_FALLBACK=demo` — optional canned SQL when OpenAI is unavailable
+
+---
+
 ## Getting Started
 
 ### Prerequisites
+
 - Python 3.11+
 - Node.js 18+ and npm
-- An OpenAI API key (optional: the engine has an offline fallback mode so the entire demo works even without network access)
+- OpenAI API key recommended (`OPENAI_API_KEY` in `.env`). For offline demos only, set `PARITY_ALLOW_LLM_FALLBACK=demo` in `.env`.
 
 ### 1. Set Up the Backend
 
@@ -195,6 +241,7 @@ PYTHONPATH=. .venv/bin/pytest tests/ -q
 ```
 
 All 39 tests should pass in under one second:
+
 ```
 .......................................                                  [100%]
 39 passed in 0.72s

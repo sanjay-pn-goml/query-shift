@@ -10,21 +10,10 @@ import pandas as pd
 import yaml
 
 DEFAULT_RULES_PATH = Path(__file__).parent.parent / "schemas" / "proof_rules.yaml"
-_LEGACY_JSON_PATH = Path(__file__).parent.parent / "schemas" / "invariant_rules.json"
-
-
-def _migrate_json_to_yaml_if_needed(yaml_path: Path) -> None:
-    if yaml_path.is_file() or not _LEGACY_JSON_PATH.is_file():
-        return
-    import json
-
-    data = json.loads(_LEGACY_JSON_PATH.read_text(encoding="utf-8"))
-    save_rules(data, yaml_path)
 
 
 def load_rules(path: Path | None = None) -> dict[str, Any]:
     p = path or DEFAULT_RULES_PATH
-    _migrate_json_to_yaml_if_needed(p)
     if not p.is_file():
         return {"version": 1, "rules": []}
     doc = yaml.safe_load(p.read_text(encoding="utf-8"))

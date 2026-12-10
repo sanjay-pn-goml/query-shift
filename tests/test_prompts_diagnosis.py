@@ -21,6 +21,43 @@ def test_risk_flags_warrant_multi_candidate() -> None:
     assert risk_flags_warrant_multi_candidate(rownum) is False
 
 
+def test_build_translation_prompts_metadata() -> None:
+    built = prompts.build_translation_prompts(
+        oracle_sql="SELECT 1",
+        risk_flags_block="",
+        schema_context="-- ddl",
+        schema_mapping="map:",
+    )
+    assert built.version == prompts.PROMPT_VERSION
+    assert len(built.fingerprint) == 16
+    assert built.fingerprint == prompts.fingerprint(built.system, built.user)
+
+
+def test_oracle_sql_wrapped_in_tags() -> None:
+    user = prompts.build_user_prompt(
+        oracle_sql="SELECT 1 FROM dual",
+        risk_flags_block="",
+        schema_context="x",
+        schema_mapping="y",
+    )
+    assert "<oracle_sql>" in user
+    assert "SELECT 1 FROM dual" in user
+    assert "</oracle_sql>" in user
+
+
+def test_previous_attempts_capped_in_prompt() -> None:
+    history = [{"sql": f"SELECT {i}", "error": "fail", "total_missing": i} for i in range(5)]
+    block = prompts._format_previous_attempts(history)
+    assert "Showing last 2 of 5" in block
+    assert "SELECT 3" in block or "SELECT 4" in block
+
+
+def test_appendix_from_join_semantics_category() -> None:
+    flags = [{"category": "join_semantics", "title": "Oracle (+) Outer Join Syntax"}]
+    appendix = prompts.dynamic_system_appendix(flags)
+    assert "OUTER JOIN" in appendix
+
+
 def test_flags_dicts_no_double_header_in_user_prompt() -> None:
     flags = [{"severity": "WARNING", "category": "join_semantics", "title": "T", "description": "D"}]
     block = flags_dicts_to_prompt_block(flags)

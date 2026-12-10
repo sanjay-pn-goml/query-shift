@@ -6,6 +6,7 @@ import AstDiffInspector from '../components/AstDiffInspector'
 import HumanReviewDossier from '../components/HumanReviewDossier'
 import { formatTranslationNotes } from '../utils/translationNotes'
 import { parseTranslationExplanation } from '../components/TranslationNotes'
+import { fetchDemoCases, findDemoCase, CUSTOM_DEMO_CASE } from '../api/demoCases'
 
 const PIPELINE_INDEX = { idle: -1, plan: 0, act: 1, review: 2, measure: 3, heal: 4, done: 5, escalated: 5 }
 
@@ -33,113 +34,22 @@ function logTagClassName(tag) {
   return 'wb-log-tag'
 }
 
-const DEFAULT_CASES = [
-  {
-    id: 'custom',
-    title: '✦ [Custom / New Query] — Type or paste any Oracle SQL',
-    oracle_sql: '',
-    reference_sql: '',
-    business_intent: "Modernize and execute custom Oracle SQL in the DuckDB sandbox (2,467 records).",
-    risk_hint: "Custom Mode: SQLGlot + dialect scan, then LLM translate; proof in DuckDB."
-  },
-  {
-    id: 'case1',
-    title: 'Case 1 — Inactive Customer Audit (Join Semantics)',
-    oracle_sql: `SELECT c.CUSTOMER_ID,
-       c.FULL_NAME,
-       COUNT(o.ORDER_ID) AS total_orders
-FROM   CUSTOMERS c, ORDERS o
-WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
-AND    o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
-GROUP BY c.CUSTOMER_ID, c.FULL_NAME
-ORDER BY c.CUSTOMER_ID;`,
-    reference_sql: `SELECT c.customer_id,
-       c.full_name,
-       COUNT(o.order_id) AS total_orders
-FROM   customers c
-LEFT JOIN orders o
-  ON   c.customer_id = o.customer_id
- AND   o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00'
-GROUP BY c.customer_id, c.full_name
-ORDER BY c.customer_id;`,
-    business_intent: "List ALL customers (including those with zero recent orders) and count orders placed on or after 2021-06-01. Customers with no qualifying orders must appear with a count of 0 — not be silently excluded.",
-    risk_hint: "Oracle (+) outer join in WHERE drops 13 dormant customers (170→157 rows)."
-  },
-  {
-    id: 'case2',
-    title: 'Case 2 — Monthly Surcharge Aggregation (NULL Semantics)',
-    oracle_sql: `SELECT NVL(o.ORDER_STATUS, 'STANDARD') AS status_group,
-       COUNT(DISTINCT o.ORDER_ID)        AS order_count,
-       ROUND(SUM(NVL(oi.SURCHARGE_AMT, 0)), 2) AS total_surcharges
-FROM   ORDERS o
-JOIN   ORDER_ITEMS oi ON o.ORDER_ID = oi.ORDER_ID
-GROUP BY NVL(o.ORDER_STATUS, 'STANDARD')
-ORDER BY status_group;`,
-    reference_sql: `SELECT COALESCE(NULLIF(o.order_status, ''), 'STANDARD') AS status_group,
-       COUNT(DISTINCT o.order_id)                        AS order_count,
-       ROUND(SUM(COALESCE(oi.surcharge_amount, 0)), 2)  AS total_surcharges
-FROM   orders o
-JOIN   order_items oi ON o.order_id = oi.order_id
-GROUP BY COALESCE(NULLIF(o.order_status, ''), 'STANDARD')
-ORDER BY status_group;`,
-    business_intent: "Group order surcharges by status. Treat both NULL and empty-string '' statuses as 'STANDARD'. Expect exactly 4 groups: CANCELLED, COMPLETE, REFUNDED, STANDARD.",
-    risk_hint: "Oracle '' = NULL. Bare COALESCE in Postgres treats '' as non-null, creating spurious group."
-  },
-  {
-    id: 'case3',
-    title: 'Case 3 — Quarter-End Revenue Report (Date Boundary)',
-    oracle_sql: `SELECT o.STORE_ID,
-       TRUNC(o.ORDER_TMS, 'Q') AS fiscal_quarter,
-       COUNT(DISTINCT o.ORDER_ID) AS total_orders,
-       ROUND(SUM(oi.UNIT_PRICE * oi.QUANTITY), 2) AS total_revenue
-FROM   ORDERS o
-JOIN   ORDER_ITEMS oi ON o.ORDER_ID = oi.ORDER_ID
-WHERE  o.ORDER_TMS <= TO_DATE('2021-06-30', 'YYYY-MM-DD')
-GROUP BY o.STORE_ID, TRUNC(o.ORDER_TMS, 'Q')
-ORDER BY o.STORE_ID, fiscal_quarter;`,
-    reference_sql: `SELECT o.store_id,
-       date_trunc('quarter', o.ordered_at) AS fiscal_quarter,
-       COUNT(DISTINCT o.order_id)           AS total_orders,
-       ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue
-FROM   orders o
-JOIN   order_items oi ON o.order_id = oi.order_id
-WHERE  o.ordered_at < DATE '2021-07-01'
-GROUP BY o.store_id, date_trunc('quarter', o.ordered_at)
-ORDER BY o.store_id, fiscal_quarter;`,
-    business_intent: "Aggregate quarterly revenue by store up to end-of-Q2 2021. Must include ALL orders placed on June 30 (including 23:59:59). Revenue invariant: total must match reference sum to within $0.01.",
-    risk_hint: "<= TO_DATE('2021-06-30') truncates at midnight -> $66.68 revenue drift."
-  },
-  {
-    id: 'case4',
-    title: 'Case 4 — Churn Risk Customer Retention (Steward Policy Escalation)',
-    oracle_sql: `SELECT c.CUSTOMER_ID,
-       c.FULL_NAME,
-       COUNT(o.ORDER_ID) AS total_orders
-FROM   CUSTOMERS c, ORDERS o
-WHERE  c.CUSTOMER_ID = o.CUSTOMER_ID(+)
-  AND  o.ORDER_TMS(+) >= TO_DATE('2021-06-01', 'YYYY-MM-DD')
-GROUP BY c.CUSTOMER_ID, c.FULL_NAME
-ORDER BY c.CUSTOMER_ID;`,
-    reference_sql: `SELECT c.customer_id,
-       c.full_name,
-       COUNT(o.order_id) AS total_orders
-FROM   customers c
-LEFT JOIN orders o
-  ON   c.customer_id = o.customer_id
- AND   o.ordered_at >= TIMESTAMP '2021-06-01 00:00:00'
-GROUP BY c.customer_id, c.full_name
-ORDER BY c.customer_id;`,
-    business_intent: "Audit customer activity and count orders placed on or after 2021-06-01. When outer join filter displacement risks silent customer drops, escalate to DBA steward for policy resolution.",
-    risk_hint: "Oracle (+) outer join in WHERE drops 13 dormant customers -> Escalate to Steward Decision Gate"
-  },
-]
+function applyDemoCaseToForm(found, setters) {
+  if (!found) return
+  setters.setOracleSql(found.oracle_sql || '')
+  setters.setReferenceSql(found.reference_sql || '')
+  setters.setBusinessIntent(found.business_intent || '')
+  setters.setRiskHint(found.risk_hint || '')
+}
 
 export default function Workbench() {
-  const [selectedCaseId, setSelectedCaseId] = useState('custom')
+  const [demoCases, setDemoCases] = useState([CUSTOM_DEMO_CASE])
+  const [casesLoadError, setCasesLoadError] = useState(null)
+  const [selectedCaseId, setSelectedCaseId] = useState('case1')
   const [oracleSql, setOracleSql] = useState('')
   const [referenceSql, setReferenceSql] = useState('')
-  const [businessIntent, setBusinessIntent] = useState(DEFAULT_CASES[0].business_intent)
-  const [riskHint, setRiskHint] = useState(DEFAULT_CASES[0].risk_hint)
+  const [businessIntent, setBusinessIntent] = useState(CUSTOM_DEMO_CASE.business_intent)
+  const [riskHint, setRiskHint] = useState(CUSTOM_DEMO_CASE.risk_hint)
   
   // Target display tab: candidate vs reference
   const [targetViewMode, setTargetViewMode] = useState('candidate') // 'candidate' | 'reference'
@@ -217,6 +127,27 @@ export default function Workbench() {
       .catch(() => {})
   }, [])
 
+  useEffect(() => {
+    fetchDemoCases()
+      .then((cases) => {
+        setDemoCases(cases)
+        const c1 = findDemoCase(cases, 'case1')
+        if (c1) {
+          setSelectedCaseId('case1')
+          applyDemoCaseToForm(c1, {
+            setOracleSql,
+            setReferenceSql,
+            setBusinessIntent,
+            setRiskHint,
+          })
+          setIsPreseededIntent(true)
+        }
+      })
+      .catch((err) => {
+        setCasesLoadError(err.message || 'Could not load demo cases')
+      })
+  }, [])
+
   const handleAutoDetectIntent = async () => {
     if (!oracleSql.trim() || isDetectingIntent) return
     setIsDetectingIntent(true)
@@ -243,7 +174,7 @@ export default function Workbench() {
   const handleSelectCase = (e) => {
     const caseId = e.target.value
     setSelectedCaseId(caseId)
-    const found = DEFAULT_CASES.find(c => c.id === caseId)
+    const found = findDemoCase(demoCases, caseId)
     if (found) {
       setOracleSql(found.oracle_sql)
       setReferenceSql(found.reference_sql)
@@ -257,7 +188,7 @@ export default function Workbench() {
 
   const handleOracleSqlChange = (val) => {
     setOracleSql(val)
-    const matched = DEFAULT_CASES.find(c => c.id !== 'custom' && c.oracle_sql.trim() === val.trim())
+    const matched = demoCases.find(c => c.id !== 'custom' && c.oracle_sql.trim() === val.trim())
     if (matched) {
       setSelectedCaseId(matched.id)
       setReferenceSql(matched.reference_sql)
@@ -276,7 +207,9 @@ export default function Workbench() {
   }
 
   const selectedCaseTitle = () =>
-    DEFAULT_CASES.find((c) => c.id === selectedCaseId)?.title || selectedCaseId
+    findDemoCase(demoCases, selectedCaseId)?.title || selectedCaseId
+
+  const selectedCaseMeta = () => findDemoCase(demoCases, selectedCaseId)
 
   const downloadParityReport = async () => {
     if (!oracleSql.trim()) return
@@ -408,7 +341,7 @@ export default function Workbench() {
           preflight_acknowledged: preflightAck,
           preflight_answers: answers,
           multi_candidate: multiCandidateMode,
-          require_steward_review: selectedCaseId === 'case4',
+          require_steward_review: Boolean(selectedCaseMeta()?.require_steward_review),
         }),
       })
       await consumeSseStream(response)
@@ -925,7 +858,12 @@ export default function Workbench() {
               minWidth: '360px'
             }}
           >
-            {DEFAULT_CASES.map(c => (
+            {casesLoadError && (
+              <span style={{ fontSize: '11px', color: 'var(--danger, #ef4444)' }} title={casesLoadError}>
+                Cases API unavailable
+              </span>
+            )}
+            {demoCases.map(c => (
               <option key={c.id} value={c.id}>{c.title}</option>
             ))}
           </select>
